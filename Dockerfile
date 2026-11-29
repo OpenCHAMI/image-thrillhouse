@@ -33,6 +33,7 @@ RUN git config --global --add safe.directory /src && \
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y \
     buildah \
+    skopeo \
     mmdebstrap \
     dnf \
     fakeroot \
