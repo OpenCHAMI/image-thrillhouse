@@ -41,6 +41,8 @@ var validPublisherTypes = map[string]bool{
 //   - squashfs requires path
 //   - registry requires url
 //   - s3 requires url and bucket
+//   - stage-prefix is s3-only, requires promote-only, and must differ from
+//     prefix
 //
 // Credentials are deliberately NOT checked here. S3_ACCESS / S3_SECRET are a
 // build-time concern, and requiring them would make `validate` unusable in the
@@ -69,6 +71,19 @@ func (p *Publish) Validate() error {
 		}
 		if p.Bucket == "" {
 			return fmt.Errorf("s3 publisher requires bucket")
+		}
+	}
+	if p.StagePrefix != "" {
+		if p.Type != "s3" {
+			return fmt.Errorf("stage-prefix is only supported on s3 publishers")
+		}
+		// A block build writes to already holds the content-tagged artifacts
+		// under prefix; staging them a second time would be redundant.
+		if !p.PromoteOnly {
+			return fmt.Errorf("stage-prefix requires promote-only: true")
+		}
+		if p.StagePrefix == p.Prefix {
+			return fmt.Errorf("stage-prefix must differ from prefix")
 		}
 	}
 	return nil

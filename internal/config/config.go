@@ -245,6 +245,14 @@ type Publish struct {
 	// rebuild uploading a rootfs nobody boots. Defaults to false, so existing
 	// configs keep publishing at build time.
 	PromoteOnly bool `yaml:"promote-only"`
+
+	// StagePrefix (promote-only s3 blocks only) has `build` stage the boot
+	// artifacts under <stage-prefix><tag>/<arch>/ in the same bucket, so that
+	// `promote --to s3` can server-side copy them to the release keys instead
+	// of pulling the image and rebuilding the SquashFS. Staging is best-effort:
+	// a failure only warns, and promote falls back to materializing from the
+	// registry when nothing complete is staged.
+	StagePrefix string `yaml:"stage-prefix"`
 }
 
 // Used for switch-case so I can make things easier add in the future
