@@ -20,7 +20,9 @@ targets:
   is written; it points at the *exact bytes* that were tested.
 - **`--to s3`** — project the image into S3 boot artifacts (rootfs / kernel /
   initramfs) under the release tag, for network boot. Pulls the content-tagged
-  image and re-extracts it — a re-package of tested bytes, never a rebuild.
+  image and re-extracts it — a re-package of tested bytes, never a rebuild. If
+  the build [staged](#copying-staged-artifacts) the artifacts, they are copied
+  instead.
 - **`--to squashfs`** — write a local SquashFS image at `<path>/<name>-<release>.squashfs`.
   Pulls the content-tagged image and runs `mksquashfs` on the rootfs — a re-package
   of tested bytes, never a rebuild. Requires `path` on the publish block.
@@ -247,6 +249,22 @@ This is useful when S3 is only for network boot (PXE) and a separate
 receive only `vmlinuz` and `initramfs.img`; the `rootfs.squashfs` upload is
 skipped.
 
+### Copying staged artifacts
+
+If the s3 block has a [`stage-prefix`](configuration.md#stage-prefix), the build
+already uploaded the boot artifacts under the content tag. `promote` then
+server-side copies them to the release keys instead of pulling and
+re-extracting the image — no data passes through the host running `promote`:
+
+```
+# staging/compute/<content-tag>/x86_64/*  →  compute/release-0.0.1/x86_64/*
+```
+
+All three artifacts must be staged; if any is missing, `promote` falls back to
+the pull-and-extract path above. Objects over 5 GiB are copied with a multipart
+copy. The rootfs is copied last, so an interrupted copy never passes for a
+finished release.
+
 > Cross-arch note: materializing every arch in one invocation pulls and mounts
 > each arch's image on the host running `promote`. If your environment can't pull
 > a foreign-arch image, run `promote --to s3 --arch <arch>` on a host of that arch
@@ -312,7 +330,8 @@ Pass `--force` to re-materialize and overwrite the file.
 ## Notes and limitations
 
 - **OCI is the source of truth.** All targets read the content-tagged image from
-  the registry. There is no S3→S3, S3→registry, or squashfs→registry path.
+  the registry. The one S3→S3 path is copying artifacts the build itself staged
+  alongside its registry push; there is no S3→registry or squashfs→registry path.
 - **`--to registry` is a same-repo retag**, not a copy between repositories, and
   not a manifest list — multi-arch tags each arch's separate image. With several
   registry publish blocks, each is retagged within itself; there is no

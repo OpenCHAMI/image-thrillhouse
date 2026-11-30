@@ -298,6 +298,49 @@ func newPublishers(publishes []config.Publish, arch string) ([]publisher.Publish
 	return publishers, nil
 }
 
+// newStagers constructs the publishers a build stages artifacts to for a later
+// promote: one per promote-only s3 block with a stage-prefix. See
+// builder.SetStagers for how they differ from regular publishers.
+//
+// Missing S3 credentials disable staging with a warning rather than failing:
+// staging is optional, and CI often withholds credentials from unprotected
+// (e.g. merge request) pipelines that still need to build.
+func newStagers(publishes []config.Publish, arch string) ([]publisher.Publisher, error) {
+	if os.Getenv("S3_ACCESS") == "" || os.Getenv("S3_SECRET") == "" {
+		for _, p := range publishes {
+			if p.StagePrefix != "" {
+				slog.Warn("S3_ACCESS/S3_SECRET not set; not staging artifacts for promote",
+					"stage_prefix", p.StagePrefix)
+			}
+		}
+		return nil, nil
+	}
+	var stagers []publisher.Publisher
+	for _, p := range publishes {
+		pub, err := newStagedS3Publisher(p, arch)
+		if err != nil {
+			return nil, err
+		}
+		if pub != nil {
+			stagers = append(stagers, pub)
+		}
+	}
+	return stagers, nil
+}
+
+// newStagedS3Publisher constructs the S3 publisher for a block's staging area:
+// the same endpoint and bucket, keyed under stage-prefix. It returns nil for a
+// block that doesn't stage. Build writes through it and promote copies from it,
+// so both agree on where staged artifacts live.
+func newStagedS3Publisher(p config.Publish, arch string) (*s3pub.S3Publisher, error) {
+	if p.Type != "s3" || !p.PromoteOnly || p.StagePrefix == "" {
+		return nil, nil
+	}
+	staged := p
+	staged.Prefix = p.StagePrefix
+	return newS3Publisher(staged, arch, true)
+}
+
 // newS3Publisher constructs an S3 publisher from a publish block for the given
 // arch, reading credentials from S3_ACCESS/S3_SECRET. Shared by build's
 // newPublishers and promote's OCI->S3 path so required-field validation, the
@@ -679,6 +722,7 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 				"release", releaseTag,
 				"bucket", t.block.Bucket,
 				"prefix", t.block.Prefix,
+				"stage_prefix", t.block.StagePrefix,
 				"arch", t.arch,
 				"force", forcePromote,
 				"dry_run", dryRun,
@@ -695,7 +739,17 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 				failures = append(failures, fmt.Errorf("arch %s -> %s: %w", t.arch, s3Dest, err))
 				continue
 			}
-			if err := promote.MaterializeToS3(ctx, t.src, dst, t.cfg.Meta.Name, releaseTag, forcePromote); err != nil {
+			// Copy what the build staged when it can; that skips the pull and
+			// SquashFS entirely. Otherwise materialize from the registry.
+			staged, err := newStagedS3Publisher(t.block, t.arch)
+			copied := false
+			if err == nil {
+				copied, err = promote.CopyStagedToS3(ctx, staged, dst, t.src.Tag, releaseTag, forcePromote)
+			}
+			if err == nil && !copied {
+				err = promote.MaterializeToS3(ctx, t.src, dst, t.cfg.Meta.Name, releaseTag, forcePromote)
+			}
+			if err != nil {
 				log.Error("promote failed", "layer", t.concrete, "arch", t.arch, "dest", s3Dest, "error", err)
 				failures = append(failures, fmt.Errorf("arch %s -> %s: %w", t.arch, s3Dest, err))
 			}
@@ -943,8 +997,13 @@ func runBuild(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("publishers: %w", err)
 	}
+	stagers, err := newStagers(cfg.Publish, "")
+	if err != nil {
+		return fmt.Errorf("stagers: %w", err)
+	}
 
 	bldr := builder.New(cfg, cfgPath, b, p)
+	bldr.SetStagers(stagers)
 	bldr.SetSkipIfExists(skipIfExists)
 	bldr.SetPruneParent(pruneParent)
 	return bldr.Build(ctx)
@@ -997,8 +1056,13 @@ func buildLayer(
 	if err != nil {
 		return fmt.Errorf("publishers: %w", err)
 	}
+	stagers, err := newStagers(cfg.Publish, layer.Arch)
+	if err != nil {
+		return fmt.Errorf("stagers: %w", err)
+	}
 
 	bldr := builder.New(cfg, configPath, b, p)
+	bldr.SetStagers(stagers)
 	bldr.SetSkipIfExists(skipIfExists)
 	bldr.SetPruneParent(pruneParent)
 	return bldr.Build(ctx)

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/openchami/image-thrillhouse/internal/container"
 	"github.com/openchami/image-thrillhouse/internal/fsutil"
@@ -603,4 +605,176 @@ func (s *S3Publisher) objectExists(ctx context.Context, client *s3.Client, key s
 		return false, nil
 	}
 	return false, fmt.Errorf("head object %s: %w", key, err)
+}
+
+// Complete reports whether all three of a tag's boot artifacts are present.
+// Exists probes only the rootfs, which is enough to guard against overwriting a
+// release; a copy source must be whole, since a publish that died after the
+// rootfs upload leaves a rootfs with no kernel beside it.
+func (s *S3Publisher) Complete(ctx context.Context, tag string) (bool, error) {
+	client, err := s.createS3Client(ctx)
+	if err != nil {
+		return false, fmt.Errorf("create S3 client: %w", err)
+	}
+	rootfs, kernel, initramfs := s.objectKeys(tag, "")
+	for _, key := range []string{rootfs, kernel, initramfs} {
+		exists, err := s.objectExists(ctx, client, key)
+		if err != nil || !exists {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// Discard deletes a tag's boot artifacts. Deleting a key that isn't there is
+// not an error, so it is safe on a partial or absent publish.
+func (s *S3Publisher) Discard(ctx context.Context, tag string) error {
+	client, err := s.createS3Client(ctx)
+	if err != nil {
+		return fmt.Errorf("create S3 client: %w", err)
+	}
+	rootfs, kernel, initramfs := s.objectKeys(tag, "")
+	var errs []error
+	for _, key := range []string{rootfs, kernel, initramfs} {
+		if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(s.bucket),
+			Key:    aws.String(key),
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("delete %s: %w", key, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// CopyFrom server-side copies srcTag's boot artifacts from src into this
+// publisher's layout under dstTag. The bytes never leave the S3 service, which
+// is the point: no pull, no SquashFS, no upload. src must be reachable with this
+// publisher's endpoint and credentials (in practice, the same publish block).
+//
+// The rootfs is copied last, as Exists treats it as the marker that a tag is
+// materialized: an interrupted copy never looks like a finished one.
+func (s *S3Publisher) CopyFrom(ctx context.Context, src *S3Publisher, srcTag, dstTag string) error {
+	client, err := s.createS3Client(ctx)
+	if err != nil {
+		return fmt.Errorf("create S3 client: %w", err)
+	}
+	srcRootfs, srcKernel, srcInitramfs := src.objectKeys(srcTag, "")
+	dstRootfs, dstKernel, dstInitramfs := s.objectKeys(dstTag, "")
+	for _, pair := range [][2]string{
+		{srcKernel, dstKernel},
+		{srcInitramfs, dstInitramfs},
+		{srcRootfs, dstRootfs},
+	} {
+		if err := s.copyObject(ctx, client, src.bucket, pair[0], pair[1]); err != nil {
+			return err
+		}
+		slog.With("component", "publisher.s3").Info("copied object",
+			"source", src.bucket+"/"+pair[0], "dest", s.bucket+"/"+pair[1])
+	}
+	return nil
+}
+
+// Variables rather than constants so tests can exercise a multipart copy
+// without multi-gigabyte objects.
+var (
+	// maxCopyObjectSize is the largest object a single CopyObject may copy;
+	// anything bigger needs a multipart copy.
+	maxCopyObjectSize int64 = 5 << 30
+	// copyPartSize and copyConcurrency size a multipart copy. Parts are copied
+	// within the service, so large parts with several in flight are cheap.
+	copyPartSize    int64 = 512 << 20
+	copyConcurrency       = 8
+)
+
+// copyObject copies srcBucket/srcKey to dstKey in this publisher's bucket, with
+// a single CopyObject when it can and a multipart UploadPartCopy otherwise.
+func (s *S3Publisher) copyObject(ctx context.Context, client *s3.Client, srcBucket, srcKey, dstKey string) error {
+	head, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(srcBucket),
+		Key:    aws.String(srcKey),
+	})
+	if err != nil {
+		return fmt.Errorf("head object %s: %w", srcKey, err)
+	}
+	size := aws.ToInt64(head.ContentLength)
+	source := copySource(srcBucket, srcKey)
+
+	if size <= maxCopyObjectSize {
+		if _, err := client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:     aws.String(s.bucket),
+			Key:        aws.String(dstKey),
+			CopySource: aws.String(source),
+		}); err != nil {
+			return fmt.Errorf("copy %s to %s: %w", srcKey, dstKey, err)
+		}
+		return nil
+	}
+
+	upload, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(dstKey),
+	})
+	if err != nil {
+		return fmt.Errorf("start multipart copy to %s: %w", dstKey, err)
+	}
+
+	parts := make([]s3types.CompletedPart, (size+copyPartSize-1)/copyPartSize)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(copyConcurrency)
+	for i := range parts {
+		start := int64(i) * copyPartSize
+		end := min(start+copyPartSize, size) - 1
+		partNum := int32(i + 1)
+		g.Go(func() error {
+			out, err := client.UploadPartCopy(gctx, &s3.UploadPartCopyInput{
+				Bucket:          aws.String(s.bucket),
+				Key:             aws.String(dstKey),
+				UploadId:        upload.UploadId,
+				PartNumber:      aws.Int32(partNum),
+				CopySource:      aws.String(source),
+				CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", start, end)),
+			})
+			if err != nil {
+				return fmt.Errorf("copy part %d: %w", partNum, err)
+			}
+			parts[i] = s3types.CompletedPart{ETag: out.CopyPartResult.ETag, PartNumber: aws.Int32(partNum)}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		s.abortUpload(client, dstKey, upload.UploadId)
+		return fmt.Errorf("multipart copy %s to %s: %w", srcKey, dstKey, err)
+	}
+	if _, err := client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(s.bucket),
+		Key:             aws.String(dstKey),
+		UploadId:        upload.UploadId,
+		MultipartUpload: &s3types.CompletedMultipartUpload{Parts: parts},
+	}); err != nil {
+		s.abortUpload(client, dstKey, upload.UploadId)
+		return fmt.Errorf("complete multipart copy to %s: %w", dstKey, err)
+	}
+	return nil
+}
+
+// abortUpload releases a failed multipart upload's parts. It uses a fresh
+// context since the copy's may be the reason it failed.
+func (s *S3Publisher) abortUpload(client *s3.Client, key string, uploadID *string) {
+	if _, err := client.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(s.bucket),
+		Key:      aws.String(key),
+		UploadId: uploadID,
+	}); err != nil {
+		slog.With("component", "publisher.s3").Warn("abort multipart copy", "key", key, "error", err)
+	}
+}
+
+// copySource renders a CopySource value: "<bucket>/<key>", URL-encoded with the
+// key's '/' separators left intact.
+func copySource(bucket, key string) string {
+	segs := strings.Split(key, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return bucket + "/" + strings.Join(segs, "/")
 }

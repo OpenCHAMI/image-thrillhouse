@@ -343,6 +343,7 @@ publish:
     promote-only: true         # Optional: destination only; build never writes here
     promote-squashfs: false    # Optional: skip SquashFS during `promote --to s3` (default: true)
     include-kernel-version: false  # Optional: include kernel version in boot artifact names (default: false)
+    stage-prefix: staging/compute/  # Optional (promote-only only): build stages artifacts here for promote to copy
 ```
 
 S3 publishing reads credentials from the `S3_ACCESS` and `S3_SECRET` environment variables.
@@ -368,6 +369,32 @@ publish:
 ```
 
 Defaults to `false`, so existing configs keep publishing at build time. If filtering leaves a layer with no build-time targets, it falls back to `local` (same as declaring none) so child layers still have a parent image to build on.
+
+### `stage-prefix`
+
+Without staging, `promote --to s3` has to pull the image, mount it, and rebuild the SquashFS for every layer it releases — slow for large images, and repeated on every release. `stage-prefix` moves that work into the build, which already has the rootfs mounted:
+
+```yaml
+publish:
+  - type: registry
+    url: registry.example/openchami
+  - type: s3
+    url: https://s3.example.com
+    bucket: boot-images
+    prefix: compute/               # release artifacts: compute/<release>/<arch>/...
+    promote-only: true
+    stage-prefix: staging/compute/ # build writes staging/compute/<content-tag>/<arch>/...
+```
+
+`build` uploads the boot artifacts under `<stage-prefix><tag>/<arch>/`, in the same layout and bucket, after the regular publishers succeed. `promote --to s3` then server-side copies them to the release keys: nothing is pulled, re-packaged, or sent through the host running `promote`, and the release holds exactly the artifacts the build produced. When the staged set is missing or incomplete, `promote` falls back to materializing from the registry.
+
+Staging is best-effort:
+
+- A failed stage warns rather than failing the build, and deletes what it left so `promote` can't copy an older build's artifacts instead.
+- Staging isn't part of `--skip-if-exists`: an image already in the registry is skipped even if it was never staged, and `promote` falls back for it.
+- If `S3_ACCESS`/`S3_SECRET` aren't set, `build` warns and doesn't stage. That keeps builds working in CI pipelines that withhold S3 credentials (e.g. unprotected merge request pipelines).
+
+`stage-prefix` requires `promote-only: true` (a block `build` already writes to holds the content-tagged artifacts itself), and must differ from `prefix`. Staged artifacts accumulate one set per built content tag, so put the staging prefix under a bucket lifecycle rule that expires old objects.
 
 The S3 publisher extracts the rootfs (SquashFS), kernel, and initramfs and uploads them as a self-contained directory per tag:
 

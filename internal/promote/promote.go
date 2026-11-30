@@ -16,6 +16,11 @@
 //   - MaterializeToS3 (OCI -> S3): pull the content-tagged image, mount it, and
 //     project it into S3 boot artifacts (rootfs/kernel/initramfs) under the
 //     release tag via the S3 publisher. A re-package of tested bytes, not a build.
+//
+//   - CopyStagedToS3 (S3 -> S3): when the build staged the image's boot artifacts
+//     (see config.Publish.StagePrefix), server-side copy them to the release keys.
+//     These are the artifacts the build itself produced, so nothing is pulled,
+//     re-packaged or sent through the host running promote.
 package promote
 
 import (
@@ -28,7 +33,7 @@ import (
 	"github.com/openchami/image-thrillhouse/internal/container"
 	"github.com/openchami/image-thrillhouse/internal/publisher"
 	"github.com/openchami/image-thrillhouse/internal/publisher/registry"
-	"github.com/openchami/image-thrillhouse/internal/publisher/s3"
+	s3pub "github.com/openchami/image-thrillhouse/internal/publisher/s3"
 )
 
 // RegistrySource identifies a tested artifact already published to an OCI
@@ -98,6 +103,7 @@ func FindPublishAll(publishes []config.Publish, typ string) []config.Publish {
 // spelling the same destination look distinct.
 type publishKey struct {
 	typ, url, bucket, prefix, path string
+	stagePrefix                    string
 	tlsVerify                      string // "", "true", "false" — unset is its own value
 	promoteOnly                    bool
 }
@@ -109,6 +115,7 @@ func keyFor(p config.Publish) publishKey {
 		bucket:      p.Bucket,
 		prefix:      p.Prefix,
 		path:        p.Path,
+		stagePrefix: p.StagePrefix,
 		promoteOnly: p.PromoteOnly,
 	}
 	if p.TLSVerify != nil {
@@ -227,7 +234,7 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dst publisher.Publ
 // extractKernelVersion reads /boot from the mounted image and returns the
 // kernel version of the default kernel (or highest if no default link exists).
 func extractKernelVersion(mountPath string) (string, error) {
-	return s3.FindBootKernelVersion(mountPath)
+	return s3pub.FindBootKernelVersion(mountPath)
 }
 
 // MaterializeToSquashfs projects a registry image into a local SquashFS file
@@ -274,4 +281,48 @@ func MaterializeToSquashfs(ctx context.Context, src RegistrySource, dst publishe
 
 	log.Info("materialized to squashfs")
 	return nil
+}
+
+// CopyStagedToS3 promotes a release from build-time staged boot artifacts:
+// staged holds them under the content tag, and they are server-side copied to
+// dst under the release tag. It reports false (and no error) when there is
+// nothing complete to copy — staged is nil, or any of the three artifacts is
+// missing under contentTag — so the caller can fall back to MaterializeToS3.
+//
+// staged and dst come from the same publish block, so they share an endpoint
+// and credentials; a copy within one S3 service needs nothing else.
+//
+// When force is false and the release is already materialized, it fails rather
+// than overwriting, exactly as MaterializeToS3 does.
+func CopyStagedToS3(ctx context.Context, staged, dst *s3pub.S3Publisher, contentTag, release string, force bool) (bool, error) {
+	if staged == nil {
+		return false, nil
+	}
+	log := slog.With("component", "promote", "content_tag", contentTag, "release", release)
+
+	complete, err := staged.Complete(ctx, contentTag)
+	if err != nil {
+		return false, fmt.Errorf("check staged artifacts: %w", err)
+	}
+	if !complete {
+		log.Info("no complete staged artifacts; materializing from the registry")
+		return false, nil
+	}
+
+	if !force {
+		exists, err := dst.Exists(ctx, "", []string{release}, "")
+		if err != nil {
+			return false, fmt.Errorf("check destination: %w", err)
+		}
+		if exists {
+			return false, fmt.Errorf("release %q already materialized in s3 (use --force to overwrite)", release)
+		}
+	}
+
+	log.Info("copying staged artifacts to s3 release")
+	if err := dst.CopyFrom(ctx, staged, contentTag, release); err != nil {
+		return false, fmt.Errorf("copy staged %q to %q: %w", contentTag, release, err)
+	}
+	log.Info("copied staged artifacts to s3 release")
+	return true, nil
 }

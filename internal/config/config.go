@@ -259,6 +259,14 @@ type Publish struct {
 	// (default), files are named generically (vmlinuz, initramfs.img). When true,
 	// files include the kernel version (e.g., vmlinuz-5.14.0-427, initramfs-5.14.0-427.img).
 	IncludeKernelVersion *bool `yaml:"include-kernel-version"`
+
+	// StagePrefix (promote-only s3 blocks only) has `build` stage the boot
+	// artifacts under <stage-prefix><tag>/<arch>/ in the same bucket, so that
+	// `promote --to s3` can server-side copy them to the release keys instead
+	// of pulling the image and rebuilding the SquashFS. Staging is best-effort:
+	// a failure only warns, and promote falls back to materializing from the
+	// registry when nothing complete is staged.
+	StagePrefix string `yaml:"stage-prefix"`
 }
 
 // Used for switch-case so I can make things easier add in the future
