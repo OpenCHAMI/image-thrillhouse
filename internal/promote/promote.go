@@ -103,6 +103,7 @@ func FindPublishAll(publishes []config.Publish, typ string) []config.Publish {
 type publishKey struct {
 	typ, url, bucket, prefix, path string
 	stagePrefix                    string
+	accessEnv, secretEnv           string
 	tlsVerify                      string // "", "true", "false" — unset is its own value
 	promoteOnly                    bool
 }
@@ -115,6 +116,8 @@ func keyFor(p config.Publish) publishKey {
 		prefix:      p.Prefix,
 		path:        p.Path,
 		stagePrefix: p.StagePrefix,
+		accessEnv:   p.AccessEnv,
+		secretEnv:   p.SecretEnv,
 		promoteOnly: p.PromoteOnly,
 	}
 	if p.TLSVerify != nil {
@@ -154,32 +157,47 @@ func RetagRegistry(ctx context.Context, src RegistrySource, release string, forc
 }
 
 // MaterializeToS3 projects a registry image into S3 boot artifacts under a
-// release tag. It pulls the content-tagged image, mounts its rootfs, and runs
-// the S3 publisher's extraction (SquashFS + kernel + initramfs) unchanged — a
-// re-package of already-tested bytes, never a rebuild.
+// release tag, at every destination in dsts. It pulls the content-tagged image
+// once, mounts its rootfs, and runs each S3 publisher's extraction (SquashFS +
+// kernel + initramfs) unchanged — a re-package of already-tested bytes, never a
+// rebuild. Give the publishers a shared s3.SquashCache to build the SquashFS
+// once for all of them.
 //
-// dst is a constructed S3 publisher carrying the target bucket/prefix/arch and
-// credentials; name is passed through to Publish; release is the tag the S3
+// Each dst is a constructed S3 publisher carrying the target bucket/prefix/arch
+// and credentials; name is passed through to Publish; release is the tag the S3
 // object layout is keyed under. Labels are nil — the S3 publisher does not apply
 // OCI labels.
 //
-// When force is false and the release is already materialized, it fails rather
-// than overwriting — probed via the publisher's Exists before the (expensive)
-// pull and squashfs.
-func MaterializeToS3(ctx context.Context, src RegistrySource, dst publisher.Publisher, name, release string, force bool) error {
+// When force is false, a destination where the release is already materialized
+// fails rather than being overwritten — probed via the publisher's Exists
+// before the (expensive) pull and squashfs.
+//
+// Destinations succeed or fail independently: the result holds one error per
+// destination, aligned with dsts, nil for each that succeeded.
+func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []publisher.Publisher, name, release string, force bool) []error {
 	log := slog.With("component", "promote", "source", src.Ref(), "release", release)
+	errs := make([]error, len(dsts))
 
-	if !force {
-		exists, err := dst.Exists(ctx, name, []string{release})
-		if err != nil {
-			return fmt.Errorf("check destination: %w", err)
+	pending := make([]int, 0, len(dsts))
+	for i, dst := range dsts {
+		if !force {
+			exists, err := dst.Exists(ctx, name, []string{release})
+			if err != nil {
+				errs[i] = fmt.Errorf("check destination: %w", err)
+				continue
+			}
+			if exists {
+				errs[i] = fmt.Errorf("release %q already materialized in s3 (use --force to overwrite)", release)
+				continue
+			}
 		}
-		if exists {
-			return fmt.Errorf("release %q already materialized in s3 (use --force to overwrite)", release)
-		}
+		pending = append(pending, i)
+	}
+	if len(pending) == 0 {
+		return errs
 	}
 
-	log.Info("materializing registry image to s3")
+	log.Info("materializing registry image to s3", "destinations", len(pending))
 
 	// Pull + mount the tested image. NewContainer returns a generic
 	// container.Container whose MountPath() is all the S3 publisher needs, so it
@@ -187,16 +205,21 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dst publisher.Publ
 	// rather than a fresh build.
 	c, err := buildah.NewContainer(ctx, src.Ref(), src.TLSVerify)
 	if err != nil {
-		return fmt.Errorf("pull source image %s: %w", src.Ref(), err)
+		for _, i := range pending {
+			errs[i] = fmt.Errorf("pull source image %s: %w", src.Ref(), err)
+		}
+		return errs
 	}
 	defer c.Delete()
 
-	if err := dst.Publish(ctx, c, name, []string{release}, nil); err != nil {
-		return fmt.Errorf("publish %q to s3: %w", release, err)
+	for _, i := range pending {
+		if err := dsts[i].Publish(ctx, c, name, []string{release}, nil); err != nil {
+			errs[i] = fmt.Errorf("publish %q to s3: %w", release, err)
+		}
 	}
 
 	log.Info("materialized to s3")
-	return nil
+	return errs
 }
 
 // CopyStagedToS3 promotes a release from build-time staged boot artifacts:

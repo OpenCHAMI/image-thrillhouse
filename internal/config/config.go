@@ -253,6 +253,34 @@ type Publish struct {
 	// a failure only warns, and promote falls back to materializing from the
 	// registry when nothing complete is staged.
 	StagePrefix string `yaml:"stage-prefix"`
+
+	// AccessEnv and SecretEnv (s3 only) name the environment variables holding
+	// this block's credentials, defaulting to S3_ACCESS and S3_SECRET. Blocks
+	// for different S3 services usually need different keys; naming variables
+	// rather than embedding values keeps secrets out of the config, and out of
+	// the content tag computed from it.
+	AccessEnv string `yaml:"access-env"`
+	SecretEnv string `yaml:"secret-env"`
+}
+
+// Default S3 credential environment variables, used when a block doesn't
+// name its own with access-env / secret-env.
+const (
+	DefaultS3AccessEnv = "S3_ACCESS"
+	DefaultS3SecretEnv = "S3_SECRET"
+)
+
+// S3CredentialEnv returns the environment variable names holding this block's
+// S3 credentials.
+func (p Publish) S3CredentialEnv() (accessEnv, secretEnv string) {
+	accessEnv, secretEnv = p.AccessEnv, p.SecretEnv
+	if accessEnv == "" {
+		accessEnv = DefaultS3AccessEnv
+	}
+	if secretEnv == "" {
+		secretEnv = DefaultS3SecretEnv
+	}
+	return accessEnv, secretEnv
 }
 
 // Used for switch-case so I can make things easier add in the future

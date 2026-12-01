@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -39,6 +40,8 @@ type S3Publisher struct {
 	arch      string // target arch for the key layout ("" omits the arch segment)
 	accessKey string // AWS access key ID
 	secretKey string // AWS secret access key
+
+	squash *SquashCache // shared SquashFS builds; nil builds a private one per Publish
 }
 
 // New creates a new S3Publisher with the specified configuration.
@@ -61,6 +64,69 @@ func New(endpoint, bucket, prefix, arch, accessKey, secretKey string) *S3Publish
 		accessKey: accessKey,
 		secretKey: secretKey,
 	}
+}
+
+// WithSquashCache has Publish take its SquashFS from c, so several publishers
+// writing the same container (several S3 services, or a publisher plus a
+// stager) build it once. It returns s for chaining.
+func (s *S3Publisher) WithSquashCache(c *SquashCache) *S3Publisher {
+	s.squash = c
+	return s
+}
+
+// SquashCache builds each mounted rootfs's SquashFS once and hands the same
+// file to every publisher that asks for it. A rootfs doesn't change while it
+// is being published, so the image is the same for all of them; building it
+// is the expensive part of an S3 publish. Close removes the files.
+type SquashCache struct {
+	mu      sync.Mutex
+	entries map[string]*squashEntry // mount path -> build
+}
+
+// squashEntry is one SquashFS build. once makes concurrent requests for the
+// same rootfs wait on a single build rather than racing to make two.
+type squashEntry struct {
+	once sync.Once
+	path string
+	err  error
+}
+
+// NewSquashCache returns an empty SquashCache.
+func NewSquashCache() *SquashCache {
+	return &SquashCache{entries: map[string]*squashEntry{}}
+}
+
+// get returns the SquashFS for mountPath, building it on first use. A failed
+// build is cached too: retrying the same rootfs would fail the same way.
+func (c *SquashCache) get(ctx context.Context, mountPath, name, tag string) (string, error) {
+	c.mu.Lock()
+	e, ok := c.entries[mountPath]
+	if !ok {
+		e = &squashEntry{}
+		c.entries[mountPath] = e
+	}
+	c.mu.Unlock()
+
+	e.once.Do(func() {
+		e.path, e.err = buildSquashFS(ctx, mountPath, name, tag)
+	})
+	return e.path, e.err
+}
+
+// Close removes every SquashFS the cache built.
+func (c *SquashCache) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var errs []error
+	for mountPath, e := range c.entries {
+		if e.path != "" {
+			if err := os.Remove(e.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+		delete(c.entries, mountPath)
+	}
+	return errors.Join(errs...)
 }
 
 // baseKey returns the directory all of a tag's boot artifacts live under:
@@ -139,13 +205,18 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 	log.Info("found initramfs", "path", initramfsPath, "kernel_version", kernelVersion)
 	log.Info("found vmlinuz", "path", vmlinuzPath)
 
-	// Step 2: Create SquashFS image
-	squashfsPath, err := s.createSquashFS(ctx, mountPath, name, tag)
+	// Step 2: Create SquashFS image, or reuse the one a shared cache built.
+	var squashfsPath string
+	if s.squash != nil {
+		squashfsPath, err = s.squash.get(ctx, mountPath, name, tag)
+	} else {
+		squashfsPath, err = buildSquashFS(ctx, mountPath, name, tag)
+		defer os.Remove(squashfsPath)
+	}
 	if err != nil {
 		return fmt.Errorf("create squashfs: %w", err)
 	}
-	defer os.Remove(squashfsPath)
-	log.Info("created squashfs", "path", squashfsPath)
+	log.Info("using squashfs", "path", squashfsPath)
 
 	// Step 3: Create S3 client
 	client, err := s.createS3Client(ctx)
@@ -433,8 +504,11 @@ func rpmvercmp(a, b string) int {
 	}
 }
 
+// buildSquashFS is createSquashFS, as a seam for tests.
+var buildSquashFS = createSquashFS
+
 // createSquashFS creates a SquashFS image in a temporary location
-func (s *S3Publisher) createSquashFS(ctx context.Context, mountPath, name, tag string) (string, error) {
+func createSquashFS(ctx context.Context, mountPath, name, tag string) (string, error) {
 	tmpFile, err := os.CreateTemp("", fmt.Sprintf("image-thrillhouse-%s-%s-*.squashfs", name, tag))
 	if err != nil {
 		return "", fmt.Errorf("create temp file: %w", err)

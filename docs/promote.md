@@ -208,6 +208,9 @@ image-thrillhouse promote \
 # → compute/release-0.0.1/aarch64/{rootfs.squashfs,vmlinuz,initramfs.img}
 ```
 
+A layer promoted to several S3 destinations is pulled and squashed once, then
+uploaded to each.
+
 Multi-arch materializes each arch into its own `<arch>` segment, so there is no
 collision — arches run sequentially. Pass `--arch` to materialize just one.
 
@@ -260,8 +263,9 @@ finished release.
   to a containers-auth file (e.g. `podman login` output), or rely on the default
   containers/image credential search. TLS verification follows `tls-verify` on the
   layer's `registry` publish block.
-- **S3** (`--to s3`): credentials come from the `S3_ACCESS` and `S3_SECRET`
-  environment variables, same as the build-time S3 publisher.
+- **S3** (`--to s3`): credentials come from the environment variables named by
+  each s3 block's `access-env` and `secret-env` (default `S3_ACCESS` and
+  `S3_SECRET`), same as the build-time S3 publisher.
 
 ## Notes and limitations
 

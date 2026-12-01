@@ -43,6 +43,7 @@ var validPublisherTypes = map[string]bool{
 //   - s3 requires url and bucket
 //   - stage-prefix is s3-only, requires promote-only, and must differ from
 //     prefix
+//   - access-env and secret-env are s3-only
 //
 // Credentials are deliberately NOT checked here. S3_ACCESS / S3_SECRET are a
 // build-time concern, and requiring them would make `validate` unusable in the
@@ -72,6 +73,9 @@ func (p *Publish) Validate() error {
 		if p.Bucket == "" {
 			return fmt.Errorf("s3 publisher requires bucket")
 		}
+	}
+	if (p.AccessEnv != "" || p.SecretEnv != "") && p.Type != "s3" {
+		return fmt.Errorf("access-env and secret-env are only supported on s3 publishers")
 	}
 	if p.StagePrefix != "" {
 		if p.Type != "s3" {
