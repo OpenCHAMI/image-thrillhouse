@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/openchami/image-thrillhouse/internal/publisher"
 	s3pub "github.com/openchami/image-thrillhouse/internal/publisher/s3"
 )
 
@@ -100,5 +101,29 @@ func TestCopyStagedToS3_ExistingReleaseNeedsForce(t *testing.T) {
 	}
 	if copied, err := CopyStagedToS3(context.Background(), staged, dst, "abc", "r1", true); err != nil || !copied {
 		t.Fatalf("with force = %v, %v; want true, nil", copied, err)
+	}
+}
+
+// existingPublisher reports every release as already materialized.
+type existingPublisher struct{ s3pub.S3Publisher }
+
+func (*existingPublisher) Exists(ctx context.Context, name string, tags []string, kernelVersion string) (bool, error) {
+	return true, nil
+}
+
+// Without --force, destinations that already hold the release each get their
+// own error, and with nothing left to write the image is never pulled (a pull
+// here would fail: there is no registry).
+func TestMaterializeToS3_ExistingReleasesSkipPull(t *testing.T) {
+	dsts := []publisher.Publisher{&existingPublisher{}, &existingPublisher{}}
+	errs := MaterializeToS3(context.Background(), RegistrySource{URL: "invalid.example", Name: "x", Tag: "t"},
+		dsts, "x", "r1", false)
+	if len(errs) != 2 {
+		t.Fatalf("got %d errors, want one per destination", len(errs))
+	}
+	for i, err := range errs {
+		if err == nil || !strings.Contains(err.Error(), "already materialized") {
+			t.Errorf("destination %d: got %v, want already-materialized", i, err)
+		}
 	}
 }
