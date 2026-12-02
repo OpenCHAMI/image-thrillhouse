@@ -222,14 +222,35 @@ uploaded to each.
 Multi-arch materializes each arch into its own `<arch>` segment, so there is no
 collision — arches run sequentially. Pass `--arch` to materialize just one.
 
-By default promote **fails if the release is already materialized** (probed with
-a `HeadObject` on the rootfs key before the pull, so it's cheap):
+### S3 releases are never overwritten
+
+Hosts mount released images directly, often over NFS, where replacing a file in
+use isn't reliably safe. So `promote` **never overwrites an S3 release object**,
+and `--force` does not apply to `--to s3`.
+
+Every object `promote` (or a build-time S3 publish) writes records the content
+tag it came from, as `source-tag` object metadata. Before writing, each of the
+release's keys (all three, or just the kernel and initramfs with
+[`promote-squashfs: false`](#skipping-squashfs-materialization-for-s3)) is
+checked:
+
+- **Absent:** written.
+- **Holds an artifact from the same content tag:** left in place. Rerunning a
+  release, or resuming one that was interrupted, writes only what's missing — and
+  a release already complete is detected before any image is pulled.
+- **Holds anything else** (another content tag, or no recorded source): the
+  promote fails for that destination, before writing any of its keys.
 
 ```
-Error: release "release-0.0.1" already materialized in s3 (use --force to overwrite)
+Error: refusing to overwrite published s3 object ochimg/images/compute/release-0.0.1/x86_64/rootfs.squashfs: it holds 9f2c…, not 41ab…
 ```
 
-Pass `--force` to re-materialize and overwrite the objects.
+To publish a changed image, use a new release tag. The check is made before each
+write rather than atomically, so don't run two promotes of the same release at
+once.
+
+Staged artifacts (below) are a scratch area nothing mounts, and are the one
+exception: a rebuild may replace them.
 
 ### Skipping SquashFS materialization for S3
 
@@ -266,7 +287,11 @@ re-extracting the image — no data passes through the host running `promote`:
 All three artifacts must be staged; if any is missing, `promote` falls back to
 the pull-and-extract path above. Objects over 5 GiB are copied with a multipart
 copy. The rootfs is copied last, so an interrupted copy never passes for a
-finished release.
+finished release; with `promote-squashfs: false` it isn't copied at all.
+
+Staged artifacts don't record their kernel version, so a block with
+`include-kernel-version: true` always uses the pull-and-extract path, even
+when the build staged its artifacts.
 
 > Cross-arch note: materializing every arch in one invocation pulls and mounts
 > each arch's image on the host running `promote`. If your environment can't pull
@@ -316,7 +341,7 @@ Pass `--force` to re-materialize and overwrite the file.
 | `--arch` | Target arch for a multi-arch manifest. Omit to promote every arch. |
 | `--release` | The release tag to write (required), e.g. `release-0.0.1`. |
 | `--to` | `registry` (retag), `s3` (materialize boot artifacts), or `squashfs` (materialize local image). Repeatable; each type promotes to every matching publish block. Defaults to `registry`. |
-| `--force` | Overwrite an existing release if it already exists (registry tag, or s3 objects); otherwise promote fails. |
+| `--force` | Overwrite an existing registry release tag or squashfs image instead of failing. Has no effect on s3, whose releases are [never overwritten](#s3-releases-are-never-overwritten). |
 | `--dry-run` | Resolve and print what would happen, without contacting the target. |
 | `--var-file`, `--var` | Same var inputs as `build`, so the recomputed content tag matches what was built. |
 

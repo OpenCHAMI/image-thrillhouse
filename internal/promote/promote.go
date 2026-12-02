@@ -166,20 +166,22 @@ func RetagRegistry(ctx context.Context, src RegistrySource, release string, forc
 // once for all of them.
 //
 // Each dst is a constructed S3 publisher carrying the target bucket/prefix/arch
-// and credentials; name is passed through to Publish; release is the tag the S3
-// object layout is keyed under. Labels are nil — the S3 publisher does not apply
-// OCI labels. Whether each includes the SquashFS image is controlled by its
-// promoteSquashfs field set at construction time.
+// and credentials; name is passed through to the publisher; release is the tag
+// the S3 object layout is keyed under. Whether each includes the SquashFS image
+// is controlled by its promoteSquashfs field set at construction time.
 //
-// When force is false, a destination where the release is already materialized
-// fails rather than being overwritten — probed via the publisher's Exists
-// before the (expensive) squashfs. A destination with includeKernelVersion=true
-// needs the kernel version to probe the correct keys, so when any does, the
-// image is pulled first to extract it.
+// Published S3 objects are never overwritten, and there is no force: hosts
+// mount them directly. A destination that already holds this release from
+// src's content tag is done, and is skipped before the (expensive) squashfs;
+// one holding anything else under the release fails with s3.ErrOverwrite. A
+// destination with only some of the release (an interrupted promote) gets the
+// rest. A destination with includeKernelVersion=true needs the kernel version
+// to find the release's keys, so when any does, the image is pulled first to
+// extract it.
 //
 // Destinations succeed or fail independently: the result holds one error per
 // destination, aligned with dsts, nil for each that succeeded.
-func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []publisher.Publisher, name, release string, force bool) []error {
+func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []*s3pub.S3Publisher, name, release string) []error {
 	log := slog.With("component", "promote", "source", src.Ref(), "release", release)
 	errs := make([]error, len(dsts))
 
@@ -206,7 +208,7 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []publisher.P
 
 	var kver string
 	var kverErr error
-	if !force && slices.ContainsFunc(dsts, includesKernelVersion) {
+	if slices.ContainsFunc(dsts, (*s3pub.S3Publisher).IncludeKernelVersion) {
 		if kverErr = pull(); kverErr == nil {
 			if kver, kverErr = extractKernelVersion(c.MountPath()); kverErr != nil {
 				kverErr = fmt.Errorf("extract kernel version: %w", kverErr)
@@ -216,22 +218,19 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []publisher.P
 
 	pending := make([]int, 0, len(dsts))
 	for i, dst := range dsts {
-		if !force {
-			if includesKernelVersion(dst) && kverErr != nil {
-				errs[i] = kverErr
-				continue
-			}
-			exists, err := dst.Exists(ctx, name, []string{release}, kver)
-			if err != nil {
-				errs[i] = fmt.Errorf("check destination: %w", err)
-				continue
-			}
-			if exists {
-				errs[i] = fmt.Errorf("release %q already materialized in s3 (use --force to overwrite)", release)
-				continue
-			}
+		if dst.IncludeKernelVersion() && kverErr != nil {
+			errs[i] = kverErr
+			continue
 		}
-		pending = append(pending, i)
+		done, err := dst.Materialized(ctx, release, src.Tag, kver)
+		switch {
+		case err != nil:
+			errs[i] = fmt.Errorf("check destination: %w", err)
+		case done:
+			log.Info("release already materialized from this content tag; nothing to do")
+		default:
+			pending = append(pending, i)
+		}
 	}
 	if len(pending) == 0 {
 		return errs
@@ -247,20 +246,13 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []publisher.P
 	}
 
 	for _, i := range pending {
-		if err := dsts[i].Publish(ctx, c, name, []string{release}, nil); err != nil {
+		if err := dsts[i].PublishRelease(ctx, c, name, release, src.Tag); err != nil {
 			errs[i] = fmt.Errorf("publish %q to s3: %w", release, err)
 		}
 	}
 
 	log.Info("materialized to s3")
 	return errs
-}
-
-// includesKernelVersion reports whether p is an S3 publisher with
-// includeKernelVersion=true, whose keys depend on the image's kernel version.
-func includesKernelVersion(p publisher.Publisher) bool {
-	k, ok := p.(interface{ IncludeKernelVersion() bool })
-	return ok && k.IncludeKernelVersion()
 }
 
 // extractKernelVersion reads /boot from the mounted image and returns the
@@ -319,18 +311,26 @@ func MaterializeToSquashfs(ctx context.Context, src RegistrySource, dst publishe
 // staged holds them under the content tag, and they are server-side copied to
 // dst under the release tag. It reports false (and no error) when there is
 // nothing complete to copy — staged is nil, or any of the three artifacts is
-// missing under contentTag — so the caller can fall back to MaterializeToS3.
+// missing under contentTag, or dst has include-kernel-version, whose keys need
+// the kernel version the staged keys don't record — so the caller can fall
+// back to MaterializeToS3.
 //
 // staged and dst come from the same publish block, so they share an endpoint
 // and credentials; a copy within one S3 service needs nothing else.
 //
-// When force is false and the release is already materialized, it fails rather
-// than overwriting, exactly as MaterializeToS3 does.
-func CopyStagedToS3(ctx context.Context, staged, dst *s3pub.S3Publisher, contentTag, release string, force bool) (bool, error) {
+// As with MaterializeToS3, nothing published is overwritten: objects already
+// copied from contentTag are skipped, and a release holding anything else
+// fails with s3.ErrOverwrite.
+func CopyStagedToS3(ctx context.Context, staged, dst *s3pub.S3Publisher, contentTag, release string) (bool, error) {
 	if staged == nil {
 		return false, nil
 	}
 	log := slog.With("component", "promote", "content_tag", contentTag, "release", release)
+
+	if dst.IncludeKernelVersion() {
+		log.Info("include-kernel-version needs the image's kernel version; materializing from the registry")
+		return false, nil
+	}
 
 	complete, err := staged.Complete(ctx, contentTag)
 	if err != nil {
@@ -339,16 +339,6 @@ func CopyStagedToS3(ctx context.Context, staged, dst *s3pub.S3Publisher, content
 	if !complete {
 		log.Info("no complete staged artifacts; materializing from the registry")
 		return false, nil
-	}
-
-	if !force {
-		exists, err := dst.Exists(ctx, "", []string{release}, "")
-		if err != nil {
-			return false, fmt.Errorf("check destination: %w", err)
-		}
-		if exists {
-			return false, fmt.Errorf("release %q already materialized in s3 (use --force to overwrite)", release)
-		}
 	}
 
 	log.Info("copying staged artifacts to s3 release")

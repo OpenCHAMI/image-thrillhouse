@@ -366,6 +366,8 @@ publish:
 
 When a layer publishes to several S3 services, the SquashFS is built once and uploaded to each.
 
+Published S3 objects are never overwritten: hosts mount them directly. Each object records the tag it was built from (`source-tag` metadata); a publish leaves objects already holding the same tag in place and fails, before writing anything, if any holds something else. Only [staged](#stage-prefix) artifacts may be replaced. See [promote](promote.md#s3-releases-are-never-overwritten).
+
 ### `promote-only`
 
 `promote-only: true` marks a block as a destination *descriptor* rather than a build-time action: `build` skips it entirely, but [`promote`](promote.md) uses it as a target.

@@ -6,6 +6,7 @@ package s3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,14 +18,31 @@ import (
 // copyS3 stands in for an S3-compatible endpoint holding objects by path
 // ("/<bucket>/<key>"). It serves HEAD, DELETE and single-request CopyObject,
 // recording the order objects were copied in, plus enough of multipart upload
-// to run a multipart copy.
+// to run a multipart copy. Objects carry their source-tag metadata.
 type copyS3 struct {
 	mu      sync.Mutex
-	objects map[string]int64 // path -> size
-	copies  []string         // destination paths, in copy order
+	objects map[string]int64  // path -> size
+	sources map[string]string // path -> source-tag metadata, when set
+	copies  []string          // destination paths, in copy order
 	deleted []string
 	parts   map[string]int64 // multipart copy: part number -> size
 	ranges  []string         // multipart copy: source ranges requested
+	pending string           // multipart copy: metadata given at create
+	uploads []string         // plain PutObject paths, in order
+}
+
+// sourceHeader is the HTTP header carrying sourceTagMeta.
+const sourceHeader = "X-Amz-Meta-Source-Tag"
+
+func (f *copyS3) setSource(path, source string) {
+	if f.sources == nil {
+		f.sources = map[string]string{}
+	}
+	if source == "" {
+		delete(f.sources, path)
+	} else {
+		f.sources[path] = source
+	}
 }
 
 func (f *copyS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -38,6 +56,9 @@ func (f *copyS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Length", fmt.Sprint(size))
+		if src, ok := f.sources[req.URL.Path]; ok {
+			w.Header().Set(sourceHeader, src)
+		}
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
 		delete(f.objects, req.URL.Path)
@@ -46,6 +67,7 @@ func (f *copyS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case http.MethodPost:
 		// CreateMultipartUpload (?uploads) or CompleteMultipartUpload (?uploadId).
 		if _, ok := req.URL.Query()["uploads"]; ok {
+			f.pending = req.Header.Get(sourceHeader)
 			fmt.Fprint(w, `<InitiateMultipartUploadResult><UploadId>up1</UploadId></InitiateMultipartUploadResult>`)
 			return
 		}
@@ -54,10 +76,18 @@ func (f *copyS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			total += size
 		}
 		f.objects[req.URL.Path] = total
+		f.setSource(req.URL.Path, f.pending)
 		f.copies = append(f.copies, req.URL.Path)
 		fmt.Fprint(w, `<CompleteMultipartUploadResult><ETag>"etag"</ETag></CompleteMultipartUploadResult>`)
 	case http.MethodPut:
 		src := req.Header.Get("X-Amz-Copy-Source")
+		if src == "" && req.URL.Query().Get("partNumber") == "" {
+			// A plain PutObject upload.
+			f.objects[req.URL.Path] = req.ContentLength
+			f.setSource(req.URL.Path, req.Header.Get(sourceHeader))
+			f.uploads = append(f.uploads, req.URL.Path)
+			return
+		}
 		if rng := req.Header.Get("X-Amz-Copy-Source-Range"); rng != "" {
 			var start, end int64
 			fmt.Sscanf(rng, "bytes=%d-%d", &start, &end)
@@ -75,6 +105,11 @@ func (f *copyS3) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		f.objects[req.URL.Path] = size
+		if req.Header.Get("X-Amz-Metadata-Directive") == "REPLACE" {
+			f.setSource(req.URL.Path, req.Header.Get(sourceHeader))
+		} else {
+			f.setSource(req.URL.Path, f.sources["/"+strings.TrimPrefix(src, "/")])
+		}
 		f.copies = append(f.copies, req.URL.Path)
 		fmt.Fprint(w, `<CopyObjectResult><ETag>"etag"</ETag></CopyObjectResult>`)
 	default:
@@ -132,12 +167,58 @@ func TestCopyFrom(t *testing.T) {
 	}
 }
 
+// With promote-squashfs off, a copy writes only the kernel and initramfs.
+func TestCopyFrom_NoSquashfs(t *testing.T) {
+	srv := &copyS3{objects: stagedObjects("b", "stage/", "abc", "x86_64")}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	staged := New(ts.URL, "b", "stage/", "x86_64", "access", "secret", true, false)
+	dst := New(ts.URL, "b", "rel/", "x86_64", "access", "secret", false, false)
+
+	if err := dst.CopyFrom(context.Background(), staged, "abc", "release-1"); err != nil {
+		t.Fatalf("CopyFrom: %v", err)
+	}
+	want := []string{
+		"/b/rel/release-1/x86_64/vmlinuz",
+		"/b/rel/release-1/x86_64/initramfs.img",
+	}
+	if fmt.Sprint(srv.copies) != fmt.Sprint(want) {
+		t.Errorf("copied %v, want %v", srv.copies, want)
+	}
+}
+
+// Staged keys carry no kernel version, so an include-kernel-version
+// destination can't be copied to.
+func TestCopyFrom_IncludeKernelVersionRefused(t *testing.T) {
+	srv := &copyS3{objects: stagedObjects("b", "stage/", "abc", "x86_64")}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	staged := New(ts.URL, "b", "stage/", "x86_64", "access", "secret", true, false)
+	dst := New(ts.URL, "b", "rel/", "x86_64", "access", "secret", true, true)
+
+	if err := dst.CopyFrom(context.Background(), staged, "abc", "release-1"); err == nil {
+		t.Fatal("CopyFrom to an include-kernel-version destination succeeded")
+	}
+	if len(srv.copies) != 0 {
+		t.Errorf("refused copy still copied %v", srv.copies)
+	}
+}
+
 func TestDiscard(t *testing.T) {
 	srv := &copyS3{objects: stagedObjects("b", "stage/", "abc", "x86_64")}
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
-	p := New(ts.URL, "b", "stage/", "x86_64", "access", "secret", true, false)
 
+	// Only staging may discard; published objects stay put.
+	published := New(ts.URL, "b", "stage/", "x86_64", "access", "secret", true, false)
+	if err := published.Discard(context.Background(), "abc"); !errors.Is(err, ErrOverwrite) {
+		t.Fatalf("Discard without AllowOverwrite = %v, want ErrOverwrite", err)
+	}
+	if len(srv.deleted) != 0 {
+		t.Fatalf("refused Discard still deleted %v", srv.deleted)
+	}
+
+	p := New(ts.URL, "b", "stage/", "x86_64", "access", "secret", true, false).AllowOverwrite()
 	if err := p.Discard(context.Background(), "abc"); err != nil {
 		t.Fatalf("Discard: %v", err)
 	}
@@ -170,7 +251,7 @@ func TestCopyObject_Multipart(t *testing.T) {
 	}
 
 	// 100 bytes is not over a 100-byte limit: one CopyObject.
-	if err := p.copyObject(context.Background(), client, "b", "stage/abc/rootfs.squashfs", "rel/x/rootfs.squashfs"); err != nil {
+	if err := p.copyObject(context.Background(), client, "b", "stage/abc/rootfs.squashfs", "rel/x/rootfs.squashfs", "abc"); err != nil {
 		t.Fatalf("single copy: %v", err)
 	}
 	if len(srv.ranges) != 0 {
@@ -178,7 +259,7 @@ func TestCopyObject_Multipart(t *testing.T) {
 	}
 
 	srv.objects["/b/stage/abc/rootfs.squashfs"] = 101
-	if err := p.copyObject(context.Background(), client, "b", "stage/abc/rootfs.squashfs", "rel/y/rootfs.squashfs"); err != nil {
+	if err := p.copyObject(context.Background(), client, "b", "stage/abc/rootfs.squashfs", "rel/y/rootfs.squashfs", "abc"); err != nil {
 		t.Fatalf("multipart copy: %v", err)
 	}
 	if got := srv.objects["/b/rel/y/rootfs.squashfs"]; got != 101 {
@@ -186,5 +267,165 @@ func TestCopyObject_Multipart(t *testing.T) {
 	}
 	if len(srv.parts) != 3 || srv.parts["3"] != 21 {
 		t.Errorf("parts = %v, want three with a 21-byte last part", srv.parts)
+	}
+	if got := srv.sources["/b/rel/y/rootfs.squashfs"]; got != "abc" {
+		t.Errorf("multipart copy recorded source %q, want abc", got)
+	}
+}
+
+// releaseFixture is a staged set for content tag abc plus whatever release
+// objects a test adds, with a publisher for each side.
+func releaseFixture(t *testing.T) (*copyS3, *S3Publisher, *S3Publisher) {
+	srv := &copyS3{objects: stagedObjects("b", "stage/", "abc", "x86_64")}
+	for path := range srv.objects {
+		srv.setSource(path, "abc")
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+	staged := New(ts.URL, "b", "stage/", "x86_64", "access", "secret", true, false).AllowOverwrite()
+	dst := New(ts.URL, "b", "rel/", "x86_64", "access", "secret", true, false)
+	return srv, staged, dst
+}
+
+const (
+	relRootfs = "/b/rel/r1/x86_64/rootfs.squashfs"
+	relKernel = "/b/rel/r1/x86_64/vmlinuz"
+	relInitrd = "/b/rel/r1/x86_64/initramfs.img"
+)
+
+func TestCopyFrom_RecordsSource(t *testing.T) {
+	srv, staged, dst := releaseFixture(t)
+	if err := dst.CopyFrom(context.Background(), staged, "abc", "r1"); err != nil {
+		t.Fatalf("CopyFrom: %v", err)
+	}
+	for _, p := range []string{relRootfs, relKernel, relInitrd} {
+		if got := srv.sources[p]; got != "abc" {
+			t.Errorf("%s recorded source %q, want abc", p, got)
+		}
+	}
+}
+
+// A rerun after an interrupted copy writes only what's missing, and never
+// touches what the first run already published.
+func TestCopyFrom_ResumesWithoutOverwriting(t *testing.T) {
+	srv, staged, dst := releaseFixture(t)
+	srv.objects[relKernel] = 64
+	srv.setSource(relKernel, "abc")
+
+	if err := dst.CopyFrom(context.Background(), staged, "abc", "r1"); err != nil {
+		t.Fatalf("CopyFrom: %v", err)
+	}
+	if want := []string{relInitrd, relRootfs}; fmt.Sprint(srv.copies) != fmt.Sprint(want) {
+		t.Errorf("copied %v, want only the missing %v", srv.copies, want)
+	}
+
+	// Run again with everything in place: nothing to do.
+	srv.copies = nil
+	if err := dst.CopyFrom(context.Background(), staged, "abc", "r1"); err != nil {
+		t.Fatalf("CopyFrom on a finished release: %v", err)
+	}
+	if len(srv.copies) != 0 {
+		t.Errorf("finished release was rewritten: %v", srv.copies)
+	}
+}
+
+// A release object from another source — or with no recorded source at all —
+// is never replaced, and the refusal comes before anything is written.
+func TestCopyFrom_RefusesOverwrite(t *testing.T) {
+	for _, existing := range []string{"other", ""} {
+		srv, staged, dst := releaseFixture(t)
+		srv.objects[relRootfs] = 1024
+		srv.setSource(relRootfs, existing)
+
+		err := dst.CopyFrom(context.Background(), staged, "abc", "r1")
+		if !errors.Is(err, ErrOverwrite) {
+			t.Errorf("existing source %q: got %v, want ErrOverwrite", existing, err)
+		}
+		if len(srv.copies) != 0 {
+			t.Errorf("existing source %q: refused copy still wrote %v", existing, srv.copies)
+		}
+	}
+}
+
+// Staging is a scratch area: a publisher that allows overwrites replaces.
+func TestCopyFrom_OverwriteAllowed(t *testing.T) {
+	srv, staged, dst := releaseFixture(t)
+	srv.objects[relRootfs] = 1
+	srv.setSource(relRootfs, "other")
+
+	if err := dst.AllowOverwrite().CopyFrom(context.Background(), staged, "abc", "r1"); err != nil {
+		t.Fatalf("CopyFrom: %v", err)
+	}
+	if srv.sources[relRootfs] != "abc" {
+		t.Errorf("rootfs not replaced: source %q", srv.sources[relRootfs])
+	}
+}
+
+func TestMaterialized(t *testing.T) {
+	srv, _, dst := releaseFixture(t)
+	ctx := context.Background()
+
+	if done, err := dst.Materialized(ctx, "r1", "abc", ""); err != nil || done {
+		t.Fatalf("empty release = %v, %v; want false, nil", done, err)
+	}
+
+	srv.objects[relKernel] = 64
+	srv.setSource(relKernel, "abc")
+	if done, err := dst.Materialized(ctx, "r1", "abc", ""); err != nil || done {
+		t.Fatalf("partial release = %v, %v; want false, nil", done, err)
+	}
+
+	for _, p := range []string{relRootfs, relInitrd} {
+		srv.objects[p] = 1
+		srv.setSource(p, "abc")
+	}
+	if done, err := dst.Materialized(ctx, "r1", "abc", ""); err != nil || !done {
+		t.Fatalf("finished release = %v, %v; want true, nil", done, err)
+	}
+	if _, err := dst.Materialized(ctx, "r1", "other", ""); !errors.Is(err, ErrOverwrite) {
+		t.Fatalf("release from another source: got %v, want ErrOverwrite", err)
+	}
+}
+
+// Publish follows the same rules as CopyFrom: a rerun writes only what's
+// missing, and skips building the SquashFS when the rootfs is already there.
+func TestPublish_NeverOverwrites(t *testing.T) {
+	builds := fakeSquashFS(t)
+	root := newFakeRootfs(t, "6.1.0-18-amd64", "initrd.img-6.1.0-18-amd64")
+	c := &fakeContainer{mountPath: root}
+	ctx := context.Background()
+
+	srv := &copyS3{objects: map[string]int64{}}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	pub := New(ts.URL, "b", "rel/", "x86_64", "access", "secret", true, false)
+
+	// The rootfs is already published from this tag: only the rest is written,
+	// and no SquashFS is built.
+	srv.objects[relRootfs] = 1
+	srv.setSource(relRootfs, "r1")
+	if err := pub.Publish(ctx, c, "img", []string{"r1"}, nil); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if want := []string{relKernel, relInitrd}; fmt.Sprint(srv.uploads) != fmt.Sprint(want) {
+		t.Errorf("uploaded %v, want %v", srv.uploads, want)
+	}
+	if builds.Load() != 0 {
+		t.Errorf("built a SquashFS for a rootfs already published")
+	}
+	for _, p := range []string{relKernel, relInitrd} {
+		if srv.sources[p] != "r1" {
+			t.Errorf("%s recorded source %q, want r1", p, srv.sources[p])
+		}
+	}
+
+	// Under a release, the recorded source is the content tag, and a release
+	// published from a different one is refused before anything is written.
+	srv.uploads = nil
+	if err := pub.PublishRelease(ctx, c, "img", "r1", "abc"); !errors.Is(err, ErrOverwrite) {
+		t.Fatalf("PublishRelease over another source: got %v, want ErrOverwrite", err)
+	}
+	if len(srv.uploads) != 0 {
+		t.Errorf("refused publish still uploaded %v", srv.uploads)
 	}
 }
