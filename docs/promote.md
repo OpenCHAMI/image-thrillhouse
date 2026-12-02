@@ -20,7 +20,9 @@ targets:
   is written; it points at the *exact bytes* that were tested.
 - **`--to s3`** — project the image into S3 boot artifacts (rootfs / kernel /
   initramfs) under the release tag, for network boot. Pulls the content-tagged
-  image and re-extracts it — a re-package of tested bytes, never a rebuild.
+  image and re-extracts it — a re-package of tested bytes, never a rebuild. If
+  the build [staged](#copying-staged-artifacts) the artifacts, they are copied
+  instead.
 
 The OCI registry is the source of truth in both cases. `promote` recomputes the
 layer's content tag from the manifest, so it must run from the **same checkout**
@@ -206,17 +208,55 @@ image-thrillhouse promote \
 # → compute/release-0.0.1/aarch64/{rootfs.squashfs,vmlinuz,initramfs.img}
 ```
 
+A layer promoted to several S3 destinations is pulled and squashed once, then
+uploaded to each.
+
 Multi-arch materializes each arch into its own `<arch>` segment, so there is no
 collision — arches run sequentially. Pass `--arch` to materialize just one.
 
-By default promote **fails if the release is already materialized** (probed with
-a `HeadObject` on the rootfs key before the pull, so it's cheap):
+### S3 releases are never overwritten
+
+Hosts mount released images directly, often over NFS, where replacing a file in
+use isn't reliably safe. So `promote` **never overwrites an S3 release object**,
+and `--force` does not apply to `--to s3`.
+
+Every object `promote` (or a build-time S3 publish) writes records the content
+tag it came from, as `source-tag` object metadata. Before writing, each of the
+release's three keys is checked:
+
+- **Absent:** written.
+- **Holds an artifact from the same content tag:** left in place. Rerunning a
+  release, or resuming one that was interrupted, writes only what's missing — and
+  a release already complete is detected before any image is pulled.
+- **Holds anything else** (another content tag, or no recorded source): the
+  promote fails for that destination, before writing any of its keys.
 
 ```
-Error: release "release-0.0.1" already materialized in s3 (use --force to overwrite)
+Error: refusing to overwrite published s3 object ochimg/images/compute/release-0.0.1/x86_64/rootfs.squashfs: it holds 9f2c…, not 41ab…
 ```
 
-Pass `--force` to re-materialize and overwrite the objects.
+To publish a changed image, use a new release tag. The check is made before each
+write rather than atomically, so don't run two promotes of the same release at
+once.
+
+Staged artifacts (below) are a scratch area nothing mounts, and are the one
+exception: a rebuild may replace them.
+
+### Copying staged artifacts
+
+If the s3 block has a [`stage-prefix`](configuration.md#stage-prefix), the build
+already uploaded the boot artifacts under the content tag. `promote` then
+server-side copies them to the release keys instead of pulling and
+re-extracting the image — no data passes through the host running `promote`:
+
+```
+# staging/compute/<content-tag>/x86_64/*  →  compute/release-0.0.1/x86_64/*
+```
+
+All three artifacts must be staged; if any is missing, `promote` falls back to
+the pull-and-extract path above. Objects over 5 GiB are copied with a multipart
+copy. The rootfs is copied last, so an interrupted copy never passes for a
+finished release.
 
 > Cross-arch note: materializing every arch in one invocation pulls and mounts
 > each arch's image on the host running `promote`. If your environment can't pull
@@ -232,7 +272,7 @@ Pass `--force` to re-materialize and overwrite the objects.
 | `--arch` | Target arch for a multi-arch manifest. Omit to promote every arch. |
 | `--release` | The release tag to write (required), e.g. `release-0.0.1`. |
 | `--to` | `registry` (retag) and/or `s3` (materialize boot artifacts). Repeatable; each type promotes to every matching publish block. Defaults to `registry`. |
-| `--force` | Overwrite an existing release if it already exists (registry tag, or s3 objects); otherwise promote fails. |
+| `--force` | Overwrite an existing registry release tag instead of failing. Has no effect on s3, whose releases are [never overwritten](#s3-releases-are-never-overwritten). |
 | `--dry-run` | Resolve and print what would happen, without contacting the target. |
 | `--var-file`, `--var` | Same var inputs as `build`, so the recomputed content tag matches what was built. |
 
@@ -242,13 +282,15 @@ Pass `--force` to re-materialize and overwrite the objects.
   to a containers-auth file (e.g. `podman login` output), or rely on the default
   containers/image credential search. TLS verification follows `tls-verify` on the
   layer's `registry` publish block.
-- **S3** (`--to s3`): credentials come from the `S3_ACCESS` and `S3_SECRET`
-  environment variables, same as the build-time S3 publisher.
+- **S3** (`--to s3`): credentials come from the environment variables named by
+  each s3 block's `access-env` and `secret-env` (default `S3_ACCESS` and
+  `S3_SECRET`), same as the build-time S3 publisher.
 
 ## Notes and limitations
 
 - **OCI is the source of truth.** Both targets read the content-tagged image from
-  the registry. There is no S3→S3 or S3→registry path.
+  the registry. The one S3→S3 path is copying artifacts the build itself staged
+  alongside its registry push; there is no S3→registry path.
 - **`--to registry` is a same-repo retag**, not a copy between repositories, and
   not a manifest list — multi-arch tags each arch's separate image. With several
   registry publish blocks, each is retagged within itself; there is no
