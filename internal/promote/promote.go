@@ -30,7 +30,6 @@ import (
 
 	"github.com/openchami/image-thrillhouse/internal/buildah"
 	"github.com/openchami/image-thrillhouse/internal/config"
-	"github.com/openchami/image-thrillhouse/internal/publisher"
 	"github.com/openchami/image-thrillhouse/internal/publisher/registry"
 	s3pub "github.com/openchami/image-thrillhouse/internal/publisher/s3"
 )
@@ -164,34 +163,33 @@ func RetagRegistry(ctx context.Context, src RegistrySource, release string, forc
 // once for all of them.
 //
 // Each dst is a constructed S3 publisher carrying the target bucket/prefix/arch
-// and credentials; name is passed through to Publish; release is the tag the S3
-// object layout is keyed under. Labels are nil — the S3 publisher does not apply
-// OCI labels.
+// and credentials; name is passed through to the publisher; release is the tag
+// the S3 object layout is keyed under.
 //
-// When force is false, a destination where the release is already materialized
-// fails rather than being overwritten — probed via the publisher's Exists
-// before the (expensive) pull and squashfs.
+// Published S3 objects are never overwritten, and there is no force: hosts
+// mount them directly. A destination that already holds this release from
+// src's content tag is done, and is skipped before the (expensive) pull; one
+// holding anything else under the release fails with s3.ErrOverwrite. A
+// destination with only some of the release (an interrupted promote) gets the
+// rest.
 //
 // Destinations succeed or fail independently: the result holds one error per
 // destination, aligned with dsts, nil for each that succeeded.
-func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []publisher.Publisher, name, release string, force bool) []error {
+func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []*s3pub.S3Publisher, name, release string) []error {
 	log := slog.With("component", "promote", "source", src.Ref(), "release", release)
 	errs := make([]error, len(dsts))
 
 	pending := make([]int, 0, len(dsts))
 	for i, dst := range dsts {
-		if !force {
-			exists, err := dst.Exists(ctx, name, []string{release})
-			if err != nil {
-				errs[i] = fmt.Errorf("check destination: %w", err)
-				continue
-			}
-			if exists {
-				errs[i] = fmt.Errorf("release %q already materialized in s3 (use --force to overwrite)", release)
-				continue
-			}
+		done, err := dst.Materialized(ctx, release, src.Tag)
+		switch {
+		case err != nil:
+			errs[i] = fmt.Errorf("check destination: %w", err)
+		case done:
+			log.Info("release already materialized from this content tag; nothing to do")
+		default:
+			pending = append(pending, i)
 		}
-		pending = append(pending, i)
 	}
 	if len(pending) == 0 {
 		return errs
@@ -213,7 +211,7 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []publisher.P
 	defer c.Delete()
 
 	for _, i := range pending {
-		if err := dsts[i].Publish(ctx, c, name, []string{release}, nil); err != nil {
+		if err := dsts[i].PublishRelease(ctx, c, name, release, src.Tag); err != nil {
 			errs[i] = fmt.Errorf("publish %q to s3: %w", release, err)
 		}
 	}
@@ -231,9 +229,10 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []publisher.P
 // staged and dst come from the same publish block, so they share an endpoint
 // and credentials; a copy within one S3 service needs nothing else.
 //
-// When force is false and the release is already materialized, it fails rather
-// than overwriting, exactly as MaterializeToS3 does.
-func CopyStagedToS3(ctx context.Context, staged, dst *s3pub.S3Publisher, contentTag, release string, force bool) (bool, error) {
+// As with MaterializeToS3, nothing published is overwritten: objects already
+// copied from contentTag are skipped, and a release holding anything else
+// fails with s3.ErrOverwrite.
+func CopyStagedToS3(ctx context.Context, staged, dst *s3pub.S3Publisher, contentTag, release string) (bool, error) {
 	if staged == nil {
 		return false, nil
 	}
@@ -246,16 +245,6 @@ func CopyStagedToS3(ctx context.Context, staged, dst *s3pub.S3Publisher, content
 	if !complete {
 		log.Info("no complete staged artifacts; materializing from the registry")
 		return false, nil
-	}
-
-	if !force {
-		exists, err := dst.Exists(ctx, "", []string{release})
-		if err != nil {
-			return false, fmt.Errorf("check destination: %w", err)
-		}
-		if exists {
-			return false, fmt.Errorf("release %q already materialized in s3 (use --force to overwrite)", release)
-		}
 	}
 
 	log.Info("copying staged artifacts to s3 release")

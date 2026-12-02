@@ -59,7 +59,7 @@ var (
 	// promote-specific flags
 	releaseTag   string   // Human-readable tag to publish under (e.g. release-0.0.1)
 	toTypes      []string // Promotion targets: registry (retag) and/or s3 (materialize)
-	forcePromote bool     // Overwrite an existing release artifact instead of failing
+	forcePromote bool     // Overwrite an existing registry release tag instead of failing
 	dryRun       bool     // Resolve and print actions without contacting the target
 )
 
@@ -350,7 +350,12 @@ func newStagedS3Publisher(p config.Publish, arch string) (*s3pub.S3Publisher, er
 	}
 	staged := p
 	staged.Prefix = p.StagePrefix
-	return newS3Publisher(staged, arch)
+	pub, err := newS3Publisher(staged, arch)
+	if err != nil {
+		return nil, err
+	}
+	// Nothing mounts staged artifacts, so a rebuild may replace them.
+	return pub.AllowOverwrite(), nil
 }
 
 // newS3Publisher constructs an S3 publisher from a publish block for the given
@@ -740,7 +745,6 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 				"prefix", t.block.Prefix,
 				"stage_prefix", t.block.StagePrefix,
 				"arch", t.arch,
-				"force", forcePromote,
 				"dry_run", dryRun,
 			)
 			if dryRun {
@@ -759,7 +763,7 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 			staged, err := newStagedS3Publisher(t.block, t.arch)
 			copied := false
 			if err == nil {
-				copied, err = promote.CopyStagedToS3(ctx, staged, dst, t.src.Tag, releaseTag, forcePromote)
+				copied, err = promote.CopyStagedToS3(ctx, staged, dst, t.src.Tag, releaseTag)
 			}
 			if err != nil {
 				s3Failed(t, s3Dest, err)
@@ -777,14 +781,14 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 	for _, concrete := range unstaged {
 		group := pending[concrete]
 		squash := s3pub.NewSquashCache()
-		dsts := make([]publisher.Publisher, len(group))
+		dsts := make([]*s3pub.S3Publisher, len(group))
 		for i, m := range group {
 			dsts[i] = m.dst.WithSquashCache(squash)
 		}
 		// Every s3 target of a concrete layer sources from the same registry
 		// image (the layer's first registry block), so any one's src will do.
 		first := group[0].t
-		errs := promote.MaterializeToS3(ctx, first.src, dsts, first.cfg.Meta.Name, releaseTag, forcePromote)
+		errs := promote.MaterializeToS3(ctx, first.src, dsts, first.cfg.Meta.Name, releaseTag)
 		if err := squash.Close(); err != nil {
 			log.Warn("remove squashfs", "layer", concrete, "error", err)
 		}
@@ -903,7 +907,7 @@ func init() {
 	// rather than replaced by the flag, so `--to s3` would silently mean
 	// "registry and s3". The registry default is applied in resolveTargetTypes.
 	promoteCmd.Flags().StringArrayVar(&toTypes, "to", nil, "promotion target: registry (retag) or s3 (materialize); repeatable (default registry)")
-	promoteCmd.Flags().BoolVar(&forcePromote, "force", false, "overwrite an existing release (registry tag or s3 objects) instead of failing")
+	promoteCmd.Flags().BoolVar(&forcePromote, "force", false, "overwrite an existing registry release tag instead of failing (s3 releases are never overwritten)")
 	promoteCmd.Flags().BoolVar(&dryRun, "dry-run", false, "resolve and print actions without contacting the target")
 
 	// Register all subcommands under the root command

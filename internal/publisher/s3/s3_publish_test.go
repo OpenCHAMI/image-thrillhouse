@@ -63,6 +63,11 @@ type uploadRecorder struct {
 }
 
 func (u *uploadRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	// Nothing is published yet, so Publish's pre-write checks find nothing.
+	if req.Method == http.MethodHead {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
 	if req.Method == http.MethodPut {
 		u.mu.Lock()
 		u.uploaded = append(u.uploaded, req.URL.Path)
