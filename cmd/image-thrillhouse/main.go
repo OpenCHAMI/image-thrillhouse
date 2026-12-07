@@ -275,7 +275,7 @@ func newPublishers(publishes []config.Publish, arch string) ([]publisher.Publish
 			if p.Path == "" {
 				return nil, fmt.Errorf("squashfs publisher requires path")
 			}
-			publishers = append(publishers, squashfs.New(p.Path))
+			publishers = append(publishers, squashfs.New(p.Path, arch))
 		case "registry":
 			if p.URL == "" {
 				return nil, fmt.Errorf("registry publisher requires url")
@@ -703,6 +703,7 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 				"source", t.src.Ref(),
 				"release", releaseTag,
 				"path", t.block.Path,
+				"arch", t.arch,
 				"force", forcePromote,
 				"dry_run", dryRun,
 			)
@@ -714,7 +715,7 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 				failures = append(failures, fmt.Errorf("arch %s -> squashfs: squashfs publisher requires path", t.arch))
 				continue
 			}
-			dst := squashfs.New(t.block.Path)
+			dst := squashfs.New(t.block.Path, t.arch)
 			if err := promote.MaterializeToSquashfs(ctx, t.src, dst, t.cfg.Meta.Name, releaseTag, forcePromote); err != nil {
 				log.Error("promote failed", "layer", t.concrete, "arch", t.arch, "dest", "squashfs", "error", err)
 				failures = append(failures, fmt.Errorf("arch %s -> squashfs %s: %w", t.arch, t.block.Path, err))
