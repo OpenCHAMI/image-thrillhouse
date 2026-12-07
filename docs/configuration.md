@@ -328,7 +328,8 @@ publish:
 
   - type: squashfs             # Create SquashFS image
     path: /output/images       # Output directory; file is written as
-                               # <meta.name>-<meta.tags[0]>.squashfs
+                               # <meta.name>-<meta.tags[0]>.squashfs (single-arch)
+                               # <meta.name>-<meta.tags[0]>-<arch>.squashfs (multi-arch)
     promote-only: true         # Optional: destination only; build never writes here
 
   - type: registry             # Push to container registry

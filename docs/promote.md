@@ -254,8 +254,10 @@ skipped.
 
 ## `--to squashfs` (materialize local image)
 
-Writes a local SquashFS image at `<path>/<name>-<release>.squashfs`, where `<path>`
-comes from the `squashfs` publish block and `<name>` is `meta.name`.
+Writes a local SquashFS image at `<path>/<name>-<release>[-<arch>].squashfs`, where
+`<path>` comes from the `squashfs` publish block, `<name>` is `meta.name`, and
+`<arch>` is included for multi-architecture manifests to prevent architectures
+from overwriting each other.
 
 `promote` pulls the content-tagged image, mounts its rootfs, and runs `mksquashfs`
 to create the filesystem image — the same extraction the build-time SquashFS
@@ -270,7 +272,9 @@ image-thrillhouse promote \
   --layer rocky-base \
   --release release-0.0.1 \
   --to squashfs
-# → /output/images/rocky-base-release-0.0.1.squashfs
+# → /output/images/rocky-base-release-0.0.1.squashfs (single-arch)
+# → /output/images/rocky-base-release-0.0.1-x86_64.squashfs (multi-arch)
+# → /output/images/rocky-base-release-0.0.1-aarch64.squashfs (multi-arch)
 ```
 
 By default promote **fails if the release is already materialized** (checked via
