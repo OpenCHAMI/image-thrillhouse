@@ -286,7 +286,7 @@ func newPublishers(publishes []config.Publish, arch string) ([]publisher.Publish
 			}
 			publishers = append(publishers, registry.New(p.URL, tlsVerify))
 		case "s3":
-			pub, err := newS3Publisher(p, arch)
+			pub, err := newS3Publisher(p, arch, true)
 			if err != nil {
 				return nil, err
 			}
@@ -302,7 +302,10 @@ func newPublishers(publishes []config.Publish, arch string) ([]publisher.Publish
 // arch, reading credentials from S3_ACCESS/S3_SECRET. Shared by build's
 // newPublishers and promote's OCI->S3 path so required-field validation, the
 // key layout, and credential handling stay in one place.
-func newS3Publisher(p config.Publish, arch string) (*s3pub.S3Publisher, error) {
+//
+// build-time always includes the rootfs regardless of promote-squashfs; that
+// field only affects promote --to s3.
+func newS3Publisher(p config.Publish, arch string, buildTime bool) (*s3pub.S3Publisher, error) {
 	if p.URL == "" {
 		return nil, fmt.Errorf("s3 publisher requires url")
 	}
@@ -314,9 +317,9 @@ func newS3Publisher(p config.Publish, arch string) (*s3pub.S3Publisher, error) {
 	if accessKey == "" || secretKey == "" {
 		return nil, fmt.Errorf("s3 publisher requires S3_ACCESS and S3_SECRET environment variables")
 	}
-	// Default to true (include squashfs) when the field is unset
+	// Build-time always includes rootfs; promote respects the flag.
 	promoteSquashfs := true
-	if p.PromoteSquashfs != nil {
+	if !buildTime && p.PromoteSquashfs != nil {
 		promoteSquashfs = *p.PromoteSquashfs
 	}
 	// Default to false (no kernel version in file names) when the field is unset
@@ -683,7 +686,7 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 				continue
 			}
 			s3Dest := fmt.Sprintf("%s/%s/%s", t.block.URL, t.block.Bucket, t.block.Prefix)
-			dst, err := newS3Publisher(t.block, t.arch)
+			dst, err := newS3Publisher(t.block, t.arch, false)
 			if err != nil {
 				// A configured-but-invalid publisher is a failure, not a skip,
 				// but it must not withhold the remaining destinations.

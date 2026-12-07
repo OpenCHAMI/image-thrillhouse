@@ -123,7 +123,9 @@ func (s *S3Publisher) objectKeys(tag, kernelVersion string) (rootfs, kernel, ini
 // The <arch> segment is omitted when the publisher has no arch configured.
 //
 // Whether to create/upload the SquashFS image is controlled by the
-// promoteSquashfs field set at construction time.
+// promoteSquashfs field set at construction time. This field only impacts
+// promotion: build-time S3 publishing always includes the rootfs, while
+// promote --to s3 respects the promote-squashfs setting.
 //
 // Note: Labels are not uploaded to S3 as they are only relevant for OCI images.
 func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name string, tags []string, labels map[string]string) error {
