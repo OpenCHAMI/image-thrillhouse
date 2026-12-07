@@ -512,9 +512,16 @@ func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader
 	return nil
 }
 
-// Exists reports whether this image is already materialized in S3. It probes
-// the rootfs key for the primary (first) tag — the tag-identifying artifact —
-// which is fully determined by prefix + tag + arch, so no container is needed.
+// Exists reports whether this image is already materialized in S3. When
+// promoteSquashfs is true, it probes the rootfs key for the primary (first)
+// tag — the tag-identifying artifact — which is fully determined by prefix +
+// tag + arch, so no container is needed.
+//
+// When promoteSquashfs is false, rootfs.squashfs is never uploaded, so Exists
+// probes the kernel and initramfs instead. Those are the only artifacts that
+// will be present in that mode, and their presence confirms the image was
+// previously published.
+//
 // This is also why the rootfs key deliberately carries no kernel version:
 // Exists runs before any image is pulled or mounted, so a version-bearing key
 // would be unknowable here and the --skip-if-exists guard could never fire.
@@ -539,6 +546,21 @@ func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string) (b
 	if err != nil {
 		return false, fmt.Errorf("create S3 client: %w", err)
 	}
+
+	// When squashfs is disabled, probe kernel/initramfs instead of rootfs.
+	if !s.promoteSquashfs {
+		_, kernelKey, initramfsKey := s.objectKeys(tags[0], "")
+		kernelExists, err := s.objectExists(ctx, client, kernelKey)
+		if err != nil {
+			return false, err
+		}
+		initramfsExists, err := s.objectExists(ctx, client, initramfsKey)
+		if err != nil {
+			return false, err
+		}
+		return kernelExists && initramfsExists, nil
+	}
+
 	return s.objectExists(ctx, client, s.rootfsKey(tags[0]))
 }
 
