@@ -87,7 +87,7 @@ func (r *RegistryPublisher) Publish(ctx context.Context, c container.Container, 
 // A network/auth/transport error surfaces as (false, err) rather than being
 // silently treated as "missing" — skip-if-exists should fail loud when it
 // can't tell. Operators who want best-effort behaviour can disable the flag.
-func (r *RegistryPublisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (r *RegistryPublisher) Exists(ctx context.Context, name string, tags []string, _ string) (bool, error) {
 	sys := systemContext(r.tlsVerify)
 
 	for _, t := range tags {

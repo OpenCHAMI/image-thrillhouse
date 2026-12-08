@@ -405,11 +405,11 @@ publish:
 Defaults to `true`, so existing configs that promote to S3 continue to upload
 all three artifacts (rootfs/kernel/initramfs).
 
-### `include-kernel-version` (S3 only)
+### `include-kernel-version` (S3 only, promote-time only)
 
 `include-kernel-version: true` on an S3 publish block includes the kernel version
-in the boot artifact file names. When enabled, the kernel and initramfs are
-uploaded as:
+in the boot artifact file names during **promotion**. When enabled, the kernel
+and initramfs are uploaded as:
 
 ```
 <prefix><tag>/<arch>/vmlinuz-<kernel-version>
@@ -431,7 +431,16 @@ publish:
     bucket: boot-images
     prefix: compute/
     include-kernel-version: true
+    promote-only: true
 ```
+
+**Promote-only:** This option only affects `promote --to s3`. During build-time
+S3 publishing, the kernel version is not yet known when existence checks run, so
+`--skip-if-exists` cannot work with this option enabled. If you combine
+`include-kernel-version: true` with `promote-squashfs: false`, build-time
+existence checks will always report "not found" and force a rebuild on every run.
+For this reason, `include-kernel-version` is typically used with `promote-only:
+true` to limit its impact to the promotion step.
 
 Defaults to `false`, so existing configs keep using the generic names where the
 tag's directory already identifies the image.

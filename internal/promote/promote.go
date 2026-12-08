@@ -25,8 +25,10 @@ import (
 
 	"github.com/openchami/image-thrillhouse/internal/buildah"
 	"github.com/openchami/image-thrillhouse/internal/config"
+	"github.com/openchami/image-thrillhouse/internal/container"
 	"github.com/openchami/image-thrillhouse/internal/publisher"
 	"github.com/openchami/image-thrillhouse/internal/publisher/registry"
+	"github.com/openchami/image-thrillhouse/internal/publisher/s3"
 )
 
 // RegistrySource identifies a tested artifact already published to an OCI
@@ -159,13 +161,38 @@ func RetagRegistry(ctx context.Context, src RegistrySource, release string, forc
 // promoteSquashfs field set at construction time.
 //
 // When force is false and the release is already materialized, it fails rather
-// than overwriting — probed via the publisher's Exists before the (expensive)
-// pull and squashfs.
+// than overwriting. When the S3 publisher has includeKernelVersion=true,
+// the kernel version is needed to probe the correct keys,
+// so the container is pulled first to extract it, then Exists
+// is called with that version.
 func MaterializeToS3(ctx context.Context, src RegistrySource, dst publisher.Publisher, name, release string, force bool) error {
 	log := slog.With("component", "promote", "source", src.Ref(), "release", release)
 
+	var includeKernelVersion bool
+	var c container.Container
+	var err error
+	if s3Pub, ok := dst.(interface{ IncludeKernelVersion() bool }); ok && s3Pub.IncludeKernelVersion() {
+		includeKernelVersion = true
+	}
+	if !force && includeKernelVersion {
+		// Pull the container upfront so we can discover the kernel version when
+		// needed for existence checking.
+		c, err = buildah.NewContainer(ctx, src.Ref(), src.TLSVerify)
+		if err != nil {
+			return fmt.Errorf("pull source image %s: %w", src.Ref(), err)
+		}
+		defer c.Delete()
+	}
+
 	if !force {
-		exists, err := dst.Exists(ctx, name, []string{release})
+		var kver string
+		if includeKernelVersion {
+			kver, err = extractKernelVersion(c.MountPath())
+			if err != nil {
+				return fmt.Errorf("extract kernel version: %w", err)
+			}
+		}
+		exists, err := dst.Exists(ctx, name, []string{release}, kver)
 		if err != nil {
 			return fmt.Errorf("check destination: %w", err)
 		}
@@ -176,15 +203,18 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dst publisher.Publ
 
 	log.Info("materializing registry image to s3")
 
-	// Pull + mount the tested image. NewContainer returns a generic
-	// container.Container whose MountPath() is all the S3 publisher needs, so it
-	// cannot tell (and does not care) that this rootfs came from a registry pull
-	// rather than a fresh build.
-	c, err := buildah.NewContainer(ctx, src.Ref(), src.TLSVerify)
-	if err != nil {
-		return fmt.Errorf("pull source image %s: %w", src.Ref(), err)
+	// The container is already created above when not forcing and includeKernelVersion=true
+	if force || !includeKernelVersion {
+		// Pull + mount the tested image. NewContainer returns a generic
+		// container.Container whose MountPath() is all the S3 publisher needs, so it
+		// cannot tell (and does not care) that this rootfs came from a registry pull
+		// rather than a fresh build.
+		c, err = buildah.NewContainer(ctx, src.Ref(), src.TLSVerify)
+		if err != nil {
+			return fmt.Errorf("pull source image %s: %w", src.Ref(), err)
+		}
+		defer c.Delete()
 	}
-	defer c.Delete()
 
 	if err := dst.Publish(ctx, c, name, []string{release}, nil); err != nil {
 		return fmt.Errorf("publish %q to s3: %w", release, err)
@@ -192,6 +222,12 @@ func MaterializeToS3(ctx context.Context, src RegistrySource, dst publisher.Publ
 
 	log.Info("materialized to s3")
 	return nil
+}
+
+// extractKernelVersion reads /boot from the mounted image and returns the
+// kernel version of the default kernel (or highest if no default link exists).
+func extractKernelVersion(mountPath string) (string, error) {
+	return s3.FindBootKernelVersion(mountPath)
 }
 
 // MaterializeToSquashfs projects a registry image into a local SquashFS file
@@ -211,7 +247,7 @@ func MaterializeToSquashfs(ctx context.Context, src RegistrySource, dst publishe
 	log := slog.With("component", "promote", "source", src.Ref(), "release", release)
 
 	if !force {
-		exists, err := dst.Exists(ctx, name, []string{release})
+		exists, err := dst.Exists(ctx, name, []string{release}, "")
 		if err != nil {
 			return fmt.Errorf("check destination: %w", err)
 		}

@@ -870,9 +870,15 @@ func publisherNames(ps []publisher.Publisher) []string {
 // allExist reports whether the given (name, tags) pair already exists at
 // every configured publish destination. Used to short-circuit a build when
 // the target image is already published.
+//
+// For S3 publishers with includeKernelVersion=true and promoteSquashfs=false,
+// the kernel version is unknown at build-time (it's discovered during Publish).
+// In that case we pass an empty kernelVersion, which causes Exists to probe
+// both versioned and non-versioned keys to handle the case where a previous
+// run may have uploaded with either naming scheme.
 func (b *Builder) allExist(ctx context.Context, name string, tags []string) (bool, error) {
 	for _, p := range b.publishers {
-		exists, err := p.Exists(ctx, name, tags)
+		exists, err := p.Exists(ctx, name, tags, "")
 		if err != nil {
 			return false, fmt.Errorf("check exists %T: %w", p, err)
 		}

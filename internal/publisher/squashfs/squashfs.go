@@ -85,7 +85,7 @@ func (s *SquashfsPublisher) Publish(ctx context.Context, c container.Container, 
 // Exists reports whether the squashfs output file for this (name, tags) pair
 // is already present on disk. Mirrors Publish's naming: the file is named
 // after the primary (first) tag, with an optional architecture suffix.
-func (s *SquashfsPublisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (s *SquashfsPublisher) Exists(ctx context.Context, name string, tags []string, _ string) (bool, error) {
 	if len(tags) == 0 {
 		return false, fmt.Errorf("squashfs publisher requires at least one tag")
 	}

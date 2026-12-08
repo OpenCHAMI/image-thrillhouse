@@ -116,7 +116,7 @@ func (p *fakePublisher) Publish(ctx context.Context, c container.Container, name
 	return nil
 }
 
-func (p *fakePublisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (p *fakePublisher) Exists(ctx context.Context, name string, tags []string, _ string) (bool, error) {
 	p.ExistsCalls++
 	p.LastName = name
 	p.LastTags = tags
@@ -131,7 +131,7 @@ func (p *errPublisher) Publish(ctx context.Context, c container.Container, name 
 	return fmt.Errorf("not implemented")
 }
 
-func (p *errPublisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (p *errPublisher) Exists(ctx context.Context, name string, tags []string, _ string) (bool, error) {
 	return false, fmt.Errorf("%s", p.msg)
 }
 

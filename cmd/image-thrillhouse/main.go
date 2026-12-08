@@ -323,8 +323,9 @@ func newS3Publisher(p config.Publish, arch string, buildTime bool) (*s3pub.S3Pub
 		promoteSquashfs = *p.PromoteSquashfs
 	}
 	// Default to false (no kernel version in file names) when the field is unset
+	// including kernel version is promote only setting
 	includeKernelVersion := false
-	if p.IncludeKernelVersion != nil {
+	if !buildTime && p.IncludeKernelVersion != nil {
 		includeKernelVersion = *p.IncludeKernelVersion
 	}
 	return s3pub.New(p.URL, p.Bucket, p.Prefix, arch, accessKey, secretKey, promoteSquashfs, includeKernelVersion), nil

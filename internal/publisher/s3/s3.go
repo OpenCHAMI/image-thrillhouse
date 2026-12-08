@@ -67,6 +67,22 @@ func New(endpoint, bucket, prefix, arch, accessKey, secretKey string, promoteSqu
 	}
 }
 
+// IncludeKernelVersion reports whether this publisher uses versioned kernel
+// file names (vmlinuz-<kver>, initramfs-<kver>.img).
+func (s *S3Publisher) IncludeKernelVersion() bool {
+	return s.includeKernelVersion
+}
+
+// FindBootKernelVersion extracts the kernel version from a mounted image rootfs.
+// It returns the kernel version of the default kernel (via /vmlinuz or /boot/vmlinuz
+// symlinks) or the highest kernel version if no default link exists.
+func FindBootKernelVersion(mountPath string) (string, error) {
+	// Create a temporary S3Publisher to reuse its findBootInitramfs logic
+	pub := &S3Publisher{}
+	_, _, kver, err := pub.findBootInitramfs(mountPath)
+	return kver, err
+}
+
 // baseKey returns the directory all of a tag's boot artifacts live under:
 //
 //	<prefix><tag>/<arch>/
@@ -540,7 +556,7 @@ func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader
 // 5xx) surfaces as (false, err) so callers fail loud rather than silently
 // rebuilding or overwriting on an infra outage. name is unused — the S3 key
 // layout is keyed by tag and arch, not by image name.
-func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string, kernelVersion string) (bool, error) {
 	if len(tags) == 0 {
 		return false, nil
 	}
@@ -551,7 +567,7 @@ func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string) (b
 
 	// When squashfs is disabled, probe kernel/initramfs instead of rootfs.
 	if !s.promoteSquashfs {
-		_, kernelKey, initramfsKey := s.objectKeys(tags[0], "")
+		_, kernelKey, initramfsKey := s.objectKeys(tags[0], kernelVersion)
 		kernelExists, err := s.objectExists(ctx, client, kernelKey)
 		if err != nil {
 			return false, err

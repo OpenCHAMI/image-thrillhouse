@@ -49,7 +49,7 @@ func TestExists_ProbesOnlyPrimaryTag(t *testing.T) {
 
 	p := New(ts.URL, "test-bucket", "img/", "x86_64", "access", "secret", true, false)
 
-	ok, err := p.Exists(context.Background(), "test-image", []string{"1.0", "latest"})
+	ok, err := p.Exists(context.Background(), "test-image", []string{"1.0", "latest"}, "")
 	if err != nil {
 		t.Fatalf("Exists returned error: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestExists_MissingPrimaryTag(t *testing.T) {
 
 	p := New(ts.URL, "test-bucket", "img/", "x86_64", "access", "secret", true, false)
 
-	ok, err := p.Exists(context.Background(), "test-image", []string{"1.0"})
+	ok, err := p.Exists(context.Background(), "test-image", []string{"1.0"}, "")
 	if err != nil {
 		t.Fatalf("Exists returned error on a missing object: %v", err)
 	}
