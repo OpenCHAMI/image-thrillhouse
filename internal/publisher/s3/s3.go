@@ -31,12 +31,14 @@ import (
 // S3Publisher uploads boot images to S3-compatible storage.
 // It creates a SquashFS rootfs and uploads it along with the kernel and initramfs.
 type S3Publisher struct {
-	endpoint  string // S3 endpoint URL
-	bucket    string // S3 bucket name
-	prefix    string // S3 key prefix
-	arch      string // target arch for the key layout ("" omits the arch segment)
-	accessKey string // AWS access key ID
-	secretKey string // AWS secret access key
+	endpoint             string // S3 endpoint URL
+	bucket               string // S3 bucket name
+	prefix               string // S3 key prefix
+	arch                 string // target arch for the key layout ("" omits the arch segment)
+	accessKey            string // AWS access key ID
+	secretKey            string // AWS secret access key
+	promoteSquashfs      bool   // whether to include SquashFS during promote (default: true)
+	includeKernelVersion bool   // whether to include kernel version in file names (default: false)
 }
 
 // New creates a new S3Publisher with the specified configuration.
@@ -50,15 +52,35 @@ type S3Publisher struct {
 //     arch path segment (single-arch / non-manifest builds)
 //   - accessKey: AWS access key ID or S3-compatible access key
 //   - secretKey: AWS secret access key or S3-compatible secret
-func New(endpoint, bucket, prefix, arch, accessKey, secretKey string) *S3Publisher {
+//   - promoteSquashfs: whether to include SquashFS during promote (default: true)
+//   - includeKernelVersion: whether to include kernel version in file names (default: false)
+func New(endpoint, bucket, prefix, arch, accessKey, secretKey string, promoteSquashfs bool, includeKernelVersion bool) *S3Publisher {
 	return &S3Publisher{
-		endpoint:  endpoint,
-		bucket:    bucket,
-		prefix:    prefix,
-		arch:      arch,
-		accessKey: accessKey,
-		secretKey: secretKey,
+		endpoint:             endpoint,
+		bucket:               bucket,
+		prefix:               prefix,
+		arch:                 arch,
+		accessKey:            accessKey,
+		secretKey:            secretKey,
+		promoteSquashfs:      promoteSquashfs,
+		includeKernelVersion: includeKernelVersion,
 	}
+}
+
+// IncludeKernelVersion reports whether this publisher uses versioned kernel
+// file names (vmlinuz-<kver>, initramfs-<kver>.img).
+func (s *S3Publisher) IncludeKernelVersion() bool {
+	return s.includeKernelVersion
+}
+
+// FindBootKernelVersion extracts the kernel version from a mounted image rootfs.
+// It returns the kernel version of the default kernel (via /vmlinuz or /boot/vmlinuz
+// symlinks) or the highest kernel version if no default link exists.
+func FindBootKernelVersion(mountPath string) (string, error) {
+	// Create a temporary S3Publisher to reuse its findBootInitramfs logic
+	pub := &S3Publisher{}
+	_, _, kver, err := pub.findBootInitramfs(mountPath)
+	return kver, err
 }
 
 // baseKey returns the directory all of a tag's boot artifacts live under:
@@ -87,17 +109,24 @@ func (s *S3Publisher) rootfsKey(tag string) string {
 // objectKeys returns the S3 keys for a tag's three boot artifacts, laid out as
 //
 //	<prefix><tag>/<arch>/rootfs.squashfs
-//	<prefix><tag>/<arch>/vmlinuz
-//	<prefix><tag>/<arch>/initramfs.img
+//	<prefix><tag>/<arch>/vmlinuz[-<kver>]
+//	<prefix><tag>/<arch>/initramfs[-<kver>].img
 //
-// The kernel and initramfs get fixed, generic names regardless of the kernel
-// version or the distro's /boot naming convention (initramfs-<kver>.img,
-// initrd-<kver>, initrd.img-<kver>). Each tag already has its own directory,
-// so the path identifies the image and consumers can find its boot artifacts
-// without knowing which kernel it carries.
-func (s *S3Publisher) objectKeys(tag string) (rootfs, kernel, initramfs string) {
+// When includeKernelVersion is false (default), the kernel and initramfs get
+// fixed, generic names regardless of the kernel version or the distro's /boot
+// naming convention (initramfs-<kver>.img, initrd-<kver>, initrd.img-<kver>).
+// Each tag already has its own directory, so the path identifies the image and
+// consumers can find its boot artifacts without knowing which kernel it carries.
+// When includeKernelVersion is true, the kernel version is appended to the file
+// names to distinguish multiple images with the same release tag but different
+// kernels.
+func (s *S3Publisher) objectKeys(tag, kernelVersion string) (rootfs, kernel, initramfs string) {
 	base := s.baseKey(tag)
-	return base + "rootfs.squashfs", base + "vmlinuz", base + "initramfs.img"
+	rootfsKey := base + "rootfs.squashfs"
+	if s.includeKernelVersion && kernelVersion != "" {
+		return rootfsKey, base + "vmlinuz-" + kernelVersion, base + "initramfs-" + kernelVersion + ".img"
+	}
+	return rootfsKey, base + "vmlinuz", base + "initramfs.img"
 }
 
 // Publish creates a SquashFS image and uploads it to S3 along with kernel and initramfs.
@@ -108,6 +137,11 @@ func (s *S3Publisher) objectKeys(tag string) (rootfs, kernel, initramfs string) 
 //   - s3://<bucket>/<prefix><tag>/<arch>/initramfs.img
 //
 // The <arch> segment is omitted when the publisher has no arch configured.
+//
+// Whether to create/upload the SquashFS image is controlled by the
+// promoteSquashfs field set at construction time. This field only impacts
+// promotion: build-time S3 publishing always includes the rootfs, while
+// promote --to s3 respects the promote-squashfs setting.
 //
 // Note: Labels are not uploaded to S3 as they are only relevant for OCI images.
 func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name string, tags []string, labels map[string]string) error {
@@ -137,15 +171,7 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 	log.Info("found initramfs", "path", initramfsPath, "kernel_version", kernelVersion)
 	log.Info("found vmlinuz", "path", vmlinuzPath)
 
-	// Step 2: Create SquashFS image
-	squashfsPath, err := s.createSquashFS(ctx, mountPath, name, tag)
-	if err != nil {
-		return fmt.Errorf("create squashfs: %w", err)
-	}
-	defer os.Remove(squashfsPath)
-	log.Info("created squashfs", "path", squashfsPath)
-
-	// Step 3: Create S3 client
+	// Step 2: Create S3 client
 	client, err := s.createS3Client(ctx)
 	if err != nil {
 		return fmt.Errorf("create S3 client: %w", err)
@@ -153,21 +179,32 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 
 	uploader := manager.NewUploader(client)
 
-	rootfsKey, vmlinuzKey, initramfsKey := s.objectKeys(tag)
+	rootfsKey, vmlinuzKey, initramfsKey := s.objectKeys(tag, kernelVersion)
 
-	// Step 4: Upload rootfs
-	if err := s.uploadFile(ctx, uploader, squashfsPath, rootfsKey); err != nil {
-		return fmt.Errorf("upload rootfs: %w", err)
+	// Step 3: Create and upload rootfs (SquashFS) if enabled
+	if s.promoteSquashfs {
+		squashfsPath, err := s.createSquashFS(ctx, mountPath, name, tag)
+		if err != nil {
+			return fmt.Errorf("create squashfs: %w", err)
+		}
+		defer os.Remove(squashfsPath)
+		log.Info("created squashfs", "path", squashfsPath)
+
+		if err := s.uploadFile(ctx, uploader, squashfsPath, rootfsKey); err != nil {
+			return fmt.Errorf("upload rootfs: %w", err)
+		}
+		log.Info("uploaded rootfs", "key", rootfsKey)
+	} else {
+		log.Info("skipping squashfs materialization (promote-squashfs=false)")
 	}
-	log.Info("uploaded rootfs", "key", rootfsKey)
 
-	// Step 5: Upload kernel
+	// Step 4: Upload kernel
 	if err := s.uploadFile(ctx, uploader, vmlinuzPath, vmlinuzKey); err != nil {
 		return fmt.Errorf("upload vmlinuz: %w", err)
 	}
 	log.Info("uploaded vmlinuz", "key", vmlinuzKey, "source", filepath.Base(vmlinuzPath))
 
-	// Step 6: Upload initramfs
+	// Step 5: Upload initramfs
 	if err := s.uploadFile(ctx, uploader, initramfsPath, initramfsKey); err != nil {
 		return fmt.Errorf("upload initramfs: %w", err)
 	}
@@ -493,9 +530,16 @@ func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader
 	return nil
 }
 
-// Exists reports whether this image is already materialized in S3. It probes
-// the rootfs key for the primary (first) tag — the tag-identifying artifact —
-// which is fully determined by prefix + tag + arch, so no container is needed.
+// Exists reports whether this image is already materialized in S3. When
+// promoteSquashfs is true, it probes the rootfs key for the primary (first)
+// tag — the tag-identifying artifact — which is fully determined by prefix +
+// tag + arch, so no container is needed.
+//
+// When promoteSquashfs is false, rootfs.squashfs is never uploaded, so Exists
+// probes the kernel and initramfs instead. Those are the only artifacts that
+// will be present in that mode, and their presence confirms the image was
+// previously published.
+//
 // This is also why the rootfs key deliberately carries no kernel version:
 // Exists runs before any image is pulled or mounted, so a version-bearing key
 // would be unknowable here and the --skip-if-exists guard could never fire.
@@ -512,7 +556,7 @@ func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader
 // 5xx) surfaces as (false, err) so callers fail loud rather than silently
 // rebuilding or overwriting on an infra outage. name is unused — the S3 key
 // layout is keyed by tag and arch, not by image name.
-func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string, kernelVersion string) (bool, error) {
 	if len(tags) == 0 {
 		return false, nil
 	}
@@ -520,6 +564,21 @@ func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string) (b
 	if err != nil {
 		return false, fmt.Errorf("create S3 client: %w", err)
 	}
+
+	// When squashfs is disabled, probe kernel/initramfs instead of rootfs.
+	if !s.promoteSquashfs {
+		_, kernelKey, initramfsKey := s.objectKeys(tags[0], kernelVersion)
+		kernelExists, err := s.objectExists(ctx, client, kernelKey)
+		if err != nil {
+			return false, err
+		}
+		initramfsExists, err := s.objectExists(ctx, client, initramfsKey)
+		if err != nil {
+			return false, err
+		}
+		return kernelExists && initramfsExists, nil
+	}
+
 	return s.objectExists(ctx, client, s.rootfsKey(tags[0]))
 }
 

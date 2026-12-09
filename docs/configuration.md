@@ -328,7 +328,9 @@ publish:
 
   - type: squashfs             # Create SquashFS image
     path: /output/images       # Output directory; file is written as
-                               # <meta.name>-<meta.tags[0]>.squashfs
+                               # <meta.name>-<meta.tags[0]>.squashfs (single-arch)
+                               # <meta.name>-<meta.tags[0]>-<arch>.squashfs (multi-arch)
+    promote-only: true         # Optional: destination only; build never writes here
 
   - type: registry             # Push to container registry
     url: registry.example.com/myorg
@@ -339,6 +341,8 @@ publish:
     bucket: boot-images
     prefix: compute/
     promote-only: true         # Optional: destination only; build never writes here
+    promote-squashfs: false    # Optional: skip SquashFS during `promote --to s3` (default: true)
+    include-kernel-version: false  # Optional: include kernel version in boot artifact names (default: false)
 ```
 
 S3 publishing reads credentials from the `S3_ACCESS` and `S3_SECRET` environment variables.
@@ -358,6 +362,9 @@ publish:
     bucket: boot-images
     prefix: compute/
     promote-only: true
+  - type: squashfs             # only `promote --to squashfs` writes here
+    path: /output/images
+    promote-only: true
 ```
 
 Defaults to `false`, so existing configs keep publishing at build time. If filtering leaves a layer with no build-time targets, it falls back to `local` (same as declaring none) so child layers still have a parent image to build on.
@@ -373,6 +380,70 @@ The S3 publisher extracts the rootfs (SquashFS), kernel, and initramfs and uploa
 `<tag>` is `meta.tags[0]` (the content tag in a manifest build). The `<arch>` segment is present for multi-arch manifest builds and omitted otherwise. The same layout is produced whether an image reaches S3 via a build-time `s3` publish block or via [`promote --to s3`](promote.md).
 
 All three objects have fixed, generic names. The publisher picks the image's kernel from `/boot` (`vmlinuz-<kver>`, `Image-<kver>` on SUSE aarch64, or an uncompressed `vmlinux-<kver>`) and uploads it as `vmlinuz`, and uploads its initramfs as `initramfs.img` whatever the distro calls it (`initramfs-<kver>.img` on RHEL / Rocky / Fedora, `initrd-<kver>` or `initrd.img-<kver>` on Debian / Ubuntu). Each tag gets its own directory, so the path identifies the image and consumers don't need to know the kernel version to find its boot files. The fixed `rootfs.squashfs` name also matters for `--skip-if-exists` and `promote`, which probe it before any image is pulled or mounted, so its key has to be derivable from `prefix`/`tag`/`arch` alone.
+
+### `promote-squashfs` (S3 only)
+
+`promote-squashfs: false` on an S3 publish block skips the SquashFS materialization
+during `promote --to s3`. Only the kernel and initramfs are uploaded; the
+`rootfs.squashfs` file is omitted.
+
+Use this when S3 is only for network boot (PXE) and you handle SquashFS
+distribution separately — for example, via a distinct `promote --to squashfs`
+step that writes a local filesystem image. This avoids storing duplicate rootfs
+data in S3 and speeds up the S3 promotion.
+
+```yaml
+publish:
+  - type: s3
+    url: https://s3.amazonaws.com
+    bucket: boot-images
+    prefix: compute/
+    promote-only: true
+    promote-squashfs: false
+```
+
+Defaults to `true`, so existing configs that promote to S3 continue to upload
+all three artifacts (rootfs/kernel/initramfs).
+
+### `include-kernel-version` (S3 only, promote-time only)
+
+`include-kernel-version: true` on an S3 publish block includes the kernel version
+in the boot artifact file names during **promotion**. When enabled, the kernel
+and initramfs are uploaded as:
+
+```
+<prefix><tag>/<arch>/vmlinuz-<kernel-version>
+<prefix><tag>/<arch>/initramfs-<kernel-version>.img
+```
+
+Instead of the generic names (`vmlinuz`, `initramfs.img`), the files carry the
+actual kernel version (e.g., `vmlinuz-5.14.0-427.el9.x86_64`,
+`initramfs-5.14.0-427.el9.x86_64.img`).
+
+Use this when you need to distinguish multiple images with the same release tag
+but different kernels, or when external tooling requires the kernel version in
+the artifact names.
+
+```yaml
+publish:
+  - type: s3
+    url: https://s3.amazonaws.com
+    bucket: boot-images
+    prefix: compute/
+    include-kernel-version: true
+    promote-only: true
+```
+
+**Promote-only:** This option only affects `promote --to s3`. During build-time
+S3 publishing, the kernel version is not yet known when existence checks run, so
+`--skip-if-exists` cannot work with this option enabled. If you combine
+`include-kernel-version: true` with `promote-squashfs: false`, build-time
+existence checks will always report "not found" and force a rebuild on every run.
+For this reason, `include-kernel-version` is typically used with `promote-only:
+true` to limit its impact to the promotion step.
+
+Defaults to `false`, so existing configs keep using the generic names where the
+tag's directory already identifies the image.
 
 ## Manifests
 

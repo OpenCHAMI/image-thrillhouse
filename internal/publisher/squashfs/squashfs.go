@@ -24,12 +24,15 @@ import (
 // or as read-only root filesystems.
 type SquashfsPublisher struct {
 	path string // Output directory for SquashFS images
+	arch string // target architecture ("" omits arch from filename)
 }
 
 // New creates a new SquashfsPublisher with the specified output directory.
 // The directory will be created if it doesn't exist.
-func New(path string) *SquashfsPublisher {
-	return &SquashfsPublisher{path: path}
+// When arch is non-empty, the output filename becomes <name>-<tag>-<arch>.squashfs
+// to prevent multi-arch manifests from overwriting each other.
+func New(path, arch string) *SquashfsPublisher {
+	return &SquashfsPublisher{path: path, arch: arch}
 }
 
 // Publish writes one SquashFS image to <path>/<name>-<tags[0]>.squashfs.
@@ -60,7 +63,11 @@ func (s *SquashfsPublisher) Publish(ctx context.Context, c container.Container, 
 	}
 
 	primary := tags[0]
-	output := filepath.Join(s.path, fmt.Sprintf("%s-%s.squashfs", name, primary))
+	baseName := fmt.Sprintf("%s-%s", name, primary)
+	if s.arch != "" {
+		baseName = fmt.Sprintf("%s-%s", baseName, s.arch)
+	}
+	output := filepath.Join(s.path, fmt.Sprintf("%s.squashfs", baseName))
 	if len(tags) > 1 {
 		log.Info("multiple tags configured; using the first for the filename",
 			"primary", primary, "ignored_tags", tags[1:])
@@ -77,13 +84,16 @@ func (s *SquashfsPublisher) Publish(ctx context.Context, c container.Container, 
 
 // Exists reports whether the squashfs output file for this (name, tags) pair
 // is already present on disk. Mirrors Publish's naming: the file is named
-// after the primary (first) tag, so a single stat of <path>/<name>-<tags[0]>
-// .squashfs is sufficient.
-func (s *SquashfsPublisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+// after the primary (first) tag, with an optional architecture suffix.
+func (s *SquashfsPublisher) Exists(ctx context.Context, name string, tags []string, _ string) (bool, error) {
 	if len(tags) == 0 {
 		return false, fmt.Errorf("squashfs publisher requires at least one tag")
 	}
-	output := filepath.Join(s.path, fmt.Sprintf("%s-%s.squashfs", name, tags[0]))
+	baseName := fmt.Sprintf("%s-%s", name, tags[0])
+	if s.arch != "" {
+		baseName = fmt.Sprintf("%s-%s", baseName, s.arch)
+	}
+	output := filepath.Join(s.path, fmt.Sprintf("%s.squashfs", baseName))
 	_, err := os.Stat(output)
 	if err == nil {
 		return true, nil

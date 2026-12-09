@@ -50,7 +50,7 @@ func (failingPublisher) Publish(ctx context.Context, c container.Container, name
 	return fmt.Errorf("registry unreachable")
 }
 
-func (failingPublisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (failingPublisher) Exists(ctx context.Context, name string, tags []string, _ string) (bool, error) {
 	return false, nil
 }
 
