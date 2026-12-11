@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -23,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/openchami/image-thrillhouse/internal/container"
 	"github.com/openchami/image-thrillhouse/internal/fsutil"
@@ -39,6 +42,27 @@ type S3Publisher struct {
 	secretKey            string // AWS secret access key
 	promoteSquashfs      bool   // whether to include SquashFS during promote (default: true)
 	includeKernelVersion bool   // whether to include kernel version in file names (default: false)
+
+	squash    *SquashCache // shared SquashFS builds; nil builds a private one per Publish
+	overwrite bool         // scratch area (staging): existing objects may be replaced
+}
+
+// sourceTagMeta is the object metadata key recording the content tag an
+// artifact was produced from. It is how a write tells an object it would merely
+// rewrite (same source: skip it) from one it would replace (refuse).
+const sourceTagMeta = "source-tag"
+
+// ErrOverwrite is returned rather than replacing a published object. Hosts
+// mount published images directly, often over NFS, where replacing a file in
+// use is not reliably safe; a published object is never overwritten.
+var ErrOverwrite = errors.New("refusing to overwrite published s3 object")
+
+// AllowOverwrite marks this publisher as writing a scratch area — the staging
+// prefix — whose objects nothing mounts, so they may be replaced and discarded.
+// Every other publisher refuses to overwrite. It returns s for chaining.
+func (s *S3Publisher) AllowOverwrite() *S3Publisher {
+	s.overwrite = true
+	return s
 }
 
 // New creates a new S3Publisher with the specified configuration.
@@ -81,6 +105,69 @@ func FindBootKernelVersion(mountPath string) (string, error) {
 	pub := &S3Publisher{}
 	_, _, kver, err := pub.findBootInitramfs(mountPath)
 	return kver, err
+}
+
+// WithSquashCache has Publish take its SquashFS from c, so several publishers
+// writing the same container (several S3 services, or a publisher plus a
+// stager) build it once. It returns s for chaining.
+func (s *S3Publisher) WithSquashCache(c *SquashCache) *S3Publisher {
+	s.squash = c
+	return s
+}
+
+// SquashCache builds each mounted rootfs's SquashFS once and hands the same
+// file to every publisher that asks for it. A rootfs doesn't change while it
+// is being published, so the image is the same for all of them; building it
+// is the expensive part of an S3 publish. Close removes the files.
+type SquashCache struct {
+	mu      sync.Mutex
+	entries map[string]*squashEntry // mount path -> build
+}
+
+// squashEntry is one SquashFS build. once makes concurrent requests for the
+// same rootfs wait on a single build rather than racing to make two.
+type squashEntry struct {
+	once sync.Once
+	path string
+	err  error
+}
+
+// NewSquashCache returns an empty SquashCache.
+func NewSquashCache() *SquashCache {
+	return &SquashCache{entries: map[string]*squashEntry{}}
+}
+
+// get returns the SquashFS for mountPath, building it on first use. A failed
+// build is cached too: retrying the same rootfs would fail the same way.
+func (c *SquashCache) get(ctx context.Context, mountPath, name, tag string) (string, error) {
+	c.mu.Lock()
+	e, ok := c.entries[mountPath]
+	if !ok {
+		e = &squashEntry{}
+		c.entries[mountPath] = e
+	}
+	c.mu.Unlock()
+
+	e.once.Do(func() {
+		e.path, e.err = buildSquashFS(ctx, mountPath, name, tag)
+	})
+	return e.path, e.err
+}
+
+// Close removes every SquashFS the cache built.
+func (c *SquashCache) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var errs []error
+	for mountPath, e := range c.entries {
+		if e.path != "" {
+			if err := os.Remove(e.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
+		delete(c.entries, mountPath)
+	}
+	return errors.Join(errs...)
 }
 
 // baseKey returns the directory all of a tag's boot artifacts live under:
@@ -129,6 +216,16 @@ func (s *S3Publisher) objectKeys(tag, kernelVersion string) (rootfs, kernel, ini
 	return rootfsKey, base + "vmlinuz", base + "initramfs.img"
 }
 
+// writeKeys returns the keys a publish of tag writes, in upload order: the
+// kernel and initramfs, then the rootfs unless promoteSquashfs is off.
+func (s *S3Publisher) writeKeys(tag, kernelVersion string) []string {
+	rootfs, kernel, initramfs := s.objectKeys(tag, kernelVersion)
+	if !s.promoteSquashfs {
+		return []string{kernel, initramfs}
+	}
+	return []string{kernel, initramfs, rootfs}
+}
+
 // Publish creates a SquashFS image and uploads it to S3 along with kernel and initramfs.
 //
 // The upload structure is a self-contained directory per tag (see objectKeys):
@@ -144,6 +241,11 @@ func (s *S3Publisher) objectKeys(tag, kernelVersion string) (rootfs, kernel, ini
 // promote --to s3 respects the promote-squashfs setting.
 //
 // Note: Labels are not uploaded to S3 as they are only relevant for OCI images.
+//
+// Published objects are never overwritten (see ErrOverwrite) unless the
+// publisher allows it (AllowOverwrite). An object already holding this tag's
+// artifact is left alone, so a publish that was interrupted can simply be run
+// again; one holding anything else fails the publish before anything is written.
 func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name string, tags []string, labels map[string]string) error {
 	if len(tags) == 0 {
 		return fmt.Errorf("s3 publisher requires at least one tag")
@@ -151,15 +253,29 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 	// Use the first tag for the image name
 	tag := tags[0]
 
-	log := slog.With("component", "publisher.s3")
 	// Say so out loud rather than dropping them silently: one build writes one
 	// self-contained directory keyed by the primary tag, and Exists probes that
 	// same key. Matches the squashfs publisher's behaviour and message.
 	if len(tags) > 1 {
-		log.Info("multiple tags configured; using the first for the s3 key layout",
+		slog.With("component", "publisher.s3").Info("multiple tags configured; using the first for the s3 key layout",
 			"primary", tag, "ignored_tags", tags[1:])
 	}
-	log.Info("publishing to s3", "bucket", s.bucket, "prefix", s.prefix)
+	return s.publish(ctx, c, name, tag, tag)
+}
+
+// PublishRelease writes c's boot artifacts under the release tag, recording
+// source — the content tag they were built from — as their provenance. It is
+// Publish for promote, where the key tag and the source differ, and follows the
+// same never-overwrite rules.
+func (s *S3Publisher) PublishRelease(ctx context.Context, c container.Container, name, release, source string) error {
+	return s.publish(ctx, c, name, release, source)
+}
+
+// publish writes c's boot artifacts under tag, recording source as their
+// provenance.
+func (s *S3Publisher) publish(ctx context.Context, c container.Container, name, tag, source string) error {
+	log := slog.With("component", "publisher.s3")
+	log.Info("publishing to s3", "bucket", s.bucket, "prefix", s.prefix, "tag", tag, "source", source)
 
 	mountPath := c.MountPath()
 
@@ -177,41 +293,120 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 		return fmt.Errorf("create S3 client: %w", err)
 	}
 
-	uploader := manager.NewUploader(client)
-
+	// Step 3: Decide what to write, refusing before anything is written if
+	// that would replace a published object.
 	rootfsKey, vmlinuzKey, initramfsKey := s.objectKeys(tag, kernelVersion)
+	if !s.promoteSquashfs {
+		log.Info("skipping squashfs materialization (promote-squashfs=false)")
+	}
+	writes, err := s.planWrites(ctx, client, source, s.writeKeys(tag, kernelVersion)...)
+	if err != nil {
+		return err
+	}
+	if len(writes) == 0 {
+		log.Info("already published to s3; nothing to write", "tag", tag)
+		return nil
+	}
 
-	// Step 3: Create and upload rootfs (SquashFS) if enabled
-	if s.promoteSquashfs {
-		squashfsPath, err := s.createSquashFS(ctx, mountPath, name, tag)
+	// Step 4: Create the SquashFS image, or reuse the one a shared cache built.
+	// Only needed when the rootfs itself is still to be written.
+	var squashfsPath string
+	if writes[rootfsKey] {
+		if s.squash != nil {
+			squashfsPath, err = s.squash.get(ctx, mountPath, name, tag)
+		} else {
+			squashfsPath, err = buildSquashFS(ctx, mountPath, name, tag)
+			defer os.Remove(squashfsPath)
+		}
 		if err != nil {
 			return fmt.Errorf("create squashfs: %w", err)
 		}
-		defer os.Remove(squashfsPath)
-		log.Info("created squashfs", "path", squashfsPath)
+		log.Info("using squashfs", "path", squashfsPath)
+	}
 
-		if err := s.uploadFile(ctx, uploader, squashfsPath, rootfsKey); err != nil {
-			return fmt.Errorf("upload rootfs: %w", err)
+	// Step 5: Upload. The rootfs goes last: Exists treats it as the marker that
+	// a tag is materialized, so an interrupted publish never looks finished.
+	uploader := manager.NewUploader(client)
+	for _, up := range []struct{ what, path, key string }{
+		{"vmlinuz", vmlinuzPath, vmlinuzKey},
+		{"initramfs", initramfsPath, initramfsKey},
+		{"rootfs", squashfsPath, rootfsKey},
+	} {
+		if !writes[up.key] {
+			continue
 		}
-		log.Info("uploaded rootfs", "key", rootfsKey)
-	} else {
-		log.Info("skipping squashfs materialization (promote-squashfs=false)")
+		if err := s.uploadFile(ctx, uploader, up.path, up.key, source); err != nil {
+			return fmt.Errorf("upload %s: %w", up.what, err)
+		}
+		log.Info("uploaded "+up.what, "key", up.key, "source", filepath.Base(up.path))
 	}
-
-	// Step 4: Upload kernel
-	if err := s.uploadFile(ctx, uploader, vmlinuzPath, vmlinuzKey); err != nil {
-		return fmt.Errorf("upload vmlinuz: %w", err)
-	}
-	log.Info("uploaded vmlinuz", "key", vmlinuzKey, "source", filepath.Base(vmlinuzPath))
-
-	// Step 5: Upload initramfs
-	if err := s.uploadFile(ctx, uploader, initramfsPath, initramfsKey); err != nil {
-		return fmt.Errorf("upload initramfs: %w", err)
-	}
-	log.Info("uploaded initramfs", "key", initramfsKey, "source", filepath.Base(initramfsPath))
 
 	log.Info("published to s3")
 	return nil
+}
+
+// objectSource reports whether key exists and, if so, the source tag recorded
+// on it ("" when it carries none, as objects from before provenance was
+// recorded do).
+func (s *S3Publisher) objectSource(ctx context.Context, client *s3.Client, key string) (exists bool, source string, err error) {
+	head, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(key),
+	})
+	if isNotFound(err) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("head object %s: %w", key, err)
+	}
+	return true, head.Metadata[sourceTagMeta], nil
+}
+
+// planWrites decides which of keys to write for artifacts from source. A key is
+// written when it is absent, or always when the publisher allows overwrites. A
+// key already holding an artifact from source is skipped. Any other existing
+// object is an ErrOverwrite — checked for every key before returning, so a
+// refused publish writes nothing at all.
+func (s *S3Publisher) planWrites(ctx context.Context, client *s3.Client, source string, keys ...string) (map[string]bool, error) {
+	writes := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		if s.overwrite {
+			writes[key] = true
+			continue
+		}
+		exists, got, err := s.objectSource(ctx, client, key)
+		switch {
+		case err != nil:
+			return nil, err
+		case !exists:
+			writes[key] = true
+		case got == source:
+			slog.With("component", "publisher.s3").Info("already published; leaving it in place",
+				"key", key, "source", source)
+		case got == "":
+			return nil, fmt.Errorf("%w %s/%s: it records no source tag, so it can't be shown to be %s",
+				ErrOverwrite, s.bucket, key, source)
+		default:
+			return nil, fmt.Errorf("%w %s/%s: it holds %s, not %s", ErrOverwrite, s.bucket, key, got, source)
+		}
+	}
+	return writes, nil
+}
+
+// Materialized reports whether all of tag's boot artifacts are already
+// published from source, meaning there is nothing left to write. It returns an
+// ErrOverwrite when any of them holds something else: writing there is refused
+// anyway, and saying so up front spares the caller pulling an image for it.
+func (s *S3Publisher) Materialized(ctx context.Context, tag, source, kernelVersion string) (bool, error) {
+	client, err := s.createS3Client(ctx)
+	if err != nil {
+		return false, fmt.Errorf("create S3 client: %w", err)
+	}
+	writes, err := s.planWrites(ctx, client, source, s.writeKeys(tag, kernelVersion)...)
+	if err != nil {
+		return false, err
+	}
+	return len(writes) == 0, nil
 }
 
 // initramfsPatterns are the /boot initramfs naming conventions, as
@@ -468,8 +663,11 @@ func rpmvercmp(a, b string) int {
 	}
 }
 
+// buildSquashFS is createSquashFS, as a seam for tests.
+var buildSquashFS = createSquashFS
+
 // createSquashFS creates a SquashFS image in a temporary location
-func (s *S3Publisher) createSquashFS(ctx context.Context, mountPath, name, tag string) (string, error) {
+func createSquashFS(ctx context.Context, mountPath, name, tag string) (string, error) {
 	tmpFile, err := os.CreateTemp("", fmt.Sprintf("image-thrillhouse-%s-%s-*.squashfs", name, tag))
 	if err != nil {
 		return "", fmt.Errorf("create temp file: %w", err)
@@ -510,8 +708,8 @@ func (s *S3Publisher) createS3Client(ctx context.Context) (*s3.Client, error) {
 	return client, nil
 }
 
-// uploadFile uploads a file to S3
-func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader, filePath, key string) error {
+// uploadFile uploads a file to S3, recording source as its provenance.
+func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader, filePath, key, source string) error {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return fmt.Errorf("open file: %w", err)
@@ -519,9 +717,10 @@ func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader
 	defer file.Close()
 
 	_, err = uploader.Upload(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
-		Body:   file,
+		Bucket:   aws.String(s.bucket),
+		Key:      aws.String(key),
+		Body:     file,
+		Metadata: map[string]string{sourceTagMeta: source},
 	})
 	if err != nil {
 		return fmt.Errorf("upload: %w", err)
@@ -593,14 +792,217 @@ func (s *S3Publisher) objectExists(ctx context.Context, client *s3.Client, key s
 	if err == nil {
 		return true, nil
 	}
-
-	var notFound *s3types.NotFound
-	if errors.As(err, &notFound) {
-		return false, nil
-	}
-	var respErr *smithyhttp.ResponseError
-	if errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusNotFound {
+	if isNotFound(err) {
 		return false, nil
 	}
 	return false, fmt.Errorf("head object %s: %w", key, err)
+}
+
+// isNotFound reports whether err is a 404: typed NotFound, or a bare HTTP 404
+// from S3-compatible services whose HEAD response carries no error body.
+func isNotFound(err error) bool {
+	var notFound *s3types.NotFound
+	if errors.As(err, &notFound) {
+		return true
+	}
+	var respErr *smithyhttp.ResponseError
+	return errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusNotFound
+}
+
+// Complete reports whether all three of a tag's boot artifacts are present.
+// Exists probes only the rootfs, which is enough to guard against overwriting a
+// release; a copy source must be whole, since a publish that died after the
+// rootfs upload leaves a rootfs with no kernel beside it.
+func (s *S3Publisher) Complete(ctx context.Context, tag string) (bool, error) {
+	client, err := s.createS3Client(ctx)
+	if err != nil {
+		return false, fmt.Errorf("create S3 client: %w", err)
+	}
+	rootfs, kernel, initramfs := s.objectKeys(tag, "")
+	for _, key := range []string{rootfs, kernel, initramfs} {
+		exists, err := s.objectExists(ctx, client, key)
+		if err != nil || !exists {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// Discard deletes a tag's boot artifacts. Deleting a key that isn't there is
+// not an error, so it is safe on a partial or absent publish. Only a publisher
+// that allows overwrites (staging) may discard: published objects stay put.
+func (s *S3Publisher) Discard(ctx context.Context, tag string) error {
+	if !s.overwrite {
+		return fmt.Errorf("%w: discard of %s is only allowed for staging", ErrOverwrite, s.baseKey(tag))
+	}
+	client, err := s.createS3Client(ctx)
+	if err != nil {
+		return fmt.Errorf("create S3 client: %w", err)
+	}
+	rootfs, kernel, initramfs := s.objectKeys(tag, "")
+	var errs []error
+	for _, key := range []string{rootfs, kernel, initramfs} {
+		if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(s.bucket),
+			Key:    aws.String(key),
+		}); err != nil {
+			errs = append(errs, fmt.Errorf("delete %s: %w", key, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// CopyFrom server-side copies srcTag's boot artifacts from src into this
+// publisher's layout under dstTag. The bytes never leave the S3 service, which
+// is the point: no pull, no SquashFS, no upload. src must be reachable with this
+// publisher's endpoint and credentials (in practice, the same publish block).
+//
+// The copies record srcTag as their source, and follow Publish's rules: nothing
+// published is overwritten, an object already copied from srcTag is skipped
+// (so an interrupted copy can be rerun), and a refusal writes nothing.
+//
+// The rootfs is copied last, as Exists treats it as the marker that a tag is
+// materialized: an interrupted copy never looks like a finished one. It is not
+// copied at all when this publisher has promoteSquashfs off.
+//
+// Staged keys carry no kernel version, so a publisher with includeKernelVersion
+// can't name its kernel and initramfs from them and refuses to copy.
+func (s *S3Publisher) CopyFrom(ctx context.Context, src *S3Publisher, srcTag, dstTag string) error {
+	if s.includeKernelVersion {
+		return errors.New("copy to an include-kernel-version destination is not supported")
+	}
+	client, err := s.createS3Client(ctx)
+	if err != nil {
+		return fmt.Errorf("create S3 client: %w", err)
+	}
+	srcRootfs, srcKernel, srcInitramfs := src.objectKeys(srcTag, "")
+	dstRootfs, dstKernel, dstInitramfs := s.objectKeys(dstTag, "")
+	writes, err := s.planWrites(ctx, client, srcTag, s.writeKeys(dstTag, "")...)
+	if err != nil {
+		return err
+	}
+	for _, pair := range [][2]string{
+		{srcKernel, dstKernel},
+		{srcInitramfs, dstInitramfs},
+		{srcRootfs, dstRootfs},
+	} {
+		if !writes[pair[1]] {
+			continue
+		}
+		if err := s.copyObject(ctx, client, src.bucket, pair[0], pair[1], srcTag); err != nil {
+			return err
+		}
+		slog.With("component", "publisher.s3").Info("copied object",
+			"source", src.bucket+"/"+pair[0], "dest", s.bucket+"/"+pair[1])
+	}
+	return nil
+}
+
+// Variables rather than constants so tests can exercise a multipart copy
+// without multi-gigabyte objects.
+var (
+	// maxCopyObjectSize is the largest object a single CopyObject may copy;
+	// anything bigger needs a multipart copy.
+	maxCopyObjectSize int64 = 5 << 30
+	// copyPartSize and copyConcurrency size a multipart copy. Parts are copied
+	// within the service, so large parts with several in flight are cheap.
+	copyPartSize    int64 = 512 << 20
+	copyConcurrency       = 8
+)
+
+// copyObject copies srcBucket/srcKey to dstKey in this publisher's bucket, with
+// a single CopyObject when it can and a multipart UploadPartCopy otherwise. The
+// copy records source as its provenance.
+func (s *S3Publisher) copyObject(ctx context.Context, client *s3.Client, srcBucket, srcKey, dstKey, source string) error {
+	head, err := client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(srcBucket),
+		Key:    aws.String(srcKey),
+	})
+	if err != nil {
+		return fmt.Errorf("head object %s: %w", srcKey, err)
+	}
+	size := aws.ToInt64(head.ContentLength)
+	copySrc := copySource(srcBucket, srcKey)
+
+	if size <= maxCopyObjectSize {
+		if _, err := client.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:            aws.String(s.bucket),
+			Key:               aws.String(dstKey),
+			CopySource:        aws.String(copySrc),
+			MetadataDirective: s3types.MetadataDirectiveReplace,
+			Metadata:          map[string]string{sourceTagMeta: source},
+		}); err != nil {
+			return fmt.Errorf("copy %s to %s: %w", srcKey, dstKey, err)
+		}
+		return nil
+	}
+
+	upload, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket:   aws.String(s.bucket),
+		Key:      aws.String(dstKey),
+		Metadata: map[string]string{sourceTagMeta: source},
+	})
+	if err != nil {
+		return fmt.Errorf("start multipart copy to %s: %w", dstKey, err)
+	}
+
+	parts := make([]s3types.CompletedPart, (size+copyPartSize-1)/copyPartSize)
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(copyConcurrency)
+	for i := range parts {
+		start := int64(i) * copyPartSize
+		end := min(start+copyPartSize, size) - 1
+		partNum := int32(i + 1)
+		g.Go(func() error {
+			out, err := client.UploadPartCopy(gctx, &s3.UploadPartCopyInput{
+				Bucket:          aws.String(s.bucket),
+				Key:             aws.String(dstKey),
+				UploadId:        upload.UploadId,
+				PartNumber:      aws.Int32(partNum),
+				CopySource:      aws.String(copySrc),
+				CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", start, end)),
+			})
+			if err != nil {
+				return fmt.Errorf("copy part %d: %w", partNum, err)
+			}
+			parts[i] = s3types.CompletedPart{ETag: out.CopyPartResult.ETag, PartNumber: aws.Int32(partNum)}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		s.abortUpload(client, dstKey, upload.UploadId)
+		return fmt.Errorf("multipart copy %s to %s: %w", srcKey, dstKey, err)
+	}
+	if _, err := client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:          aws.String(s.bucket),
+		Key:             aws.String(dstKey),
+		UploadId:        upload.UploadId,
+		MultipartUpload: &s3types.CompletedMultipartUpload{Parts: parts},
+	}); err != nil {
+		s.abortUpload(client, dstKey, upload.UploadId)
+		return fmt.Errorf("complete multipart copy to %s: %w", dstKey, err)
+	}
+	return nil
+}
+
+// abortUpload releases a failed multipart upload's parts. It uses a fresh
+// context since the copy's may be the reason it failed.
+func (s *S3Publisher) abortUpload(client *s3.Client, key string, uploadID *string) {
+	if _, err := client.AbortMultipartUpload(context.Background(), &s3.AbortMultipartUploadInput{
+		Bucket:   aws.String(s.bucket),
+		Key:      aws.String(key),
+		UploadId: uploadID,
+	}); err != nil {
+		slog.With("component", "publisher.s3").Warn("abort multipart copy", "key", key, "error", err)
+	}
+}
+
+// copySource renders a CopySource value: "<bucket>/<key>", URL-encoded with the
+// key's '/' separators left intact.
+func copySource(bucket, key string) string {
+	segs := strings.Split(key, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return bucket + "/" + strings.Join(segs, "/")
 }

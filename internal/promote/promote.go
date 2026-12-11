@@ -16,19 +16,25 @@
 //   - MaterializeToS3 (OCI -> S3): pull the content-tagged image, mount it, and
 //     project it into S3 boot artifacts (rootfs/kernel/initramfs) under the
 //     release tag via the S3 publisher. A re-package of tested bytes, not a build.
+//
+//   - CopyStagedToS3 (S3 -> S3): when the build staged the image's boot artifacts
+//     (see config.Publish.StagePrefix), server-side copy them to the release keys.
+//     These are the artifacts the build itself produced, so nothing is pulled,
+//     re-packaged or sent through the host running promote.
 package promote
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/openchami/image-thrillhouse/internal/buildah"
 	"github.com/openchami/image-thrillhouse/internal/config"
 	"github.com/openchami/image-thrillhouse/internal/container"
 	"github.com/openchami/image-thrillhouse/internal/publisher"
 	"github.com/openchami/image-thrillhouse/internal/publisher/registry"
-	"github.com/openchami/image-thrillhouse/internal/publisher/s3"
+	s3pub "github.com/openchami/image-thrillhouse/internal/publisher/s3"
 )
 
 // RegistrySource identifies a tested artifact already published to an OCI
@@ -98,6 +104,8 @@ func FindPublishAll(publishes []config.Publish, typ string) []config.Publish {
 // spelling the same destination look distinct.
 type publishKey struct {
 	typ, url, bucket, prefix, path string
+	stagePrefix                    string
+	accessEnv, secretEnv           string
 	tlsVerify                      string // "", "true", "false" — unset is its own value
 	promoteOnly                    bool
 }
@@ -109,6 +117,9 @@ func keyFor(p config.Publish) publishKey {
 		bucket:      p.Bucket,
 		prefix:      p.Prefix,
 		path:        p.Path,
+		stagePrefix: p.StagePrefix,
+		accessEnv:   p.AccessEnv,
+		secretEnv:   p.SecretEnv,
 		promoteOnly: p.PromoteOnly,
 	}
 	if p.TLSVerify != nil {
@@ -148,86 +159,106 @@ func RetagRegistry(ctx context.Context, src RegistrySource, release string, forc
 }
 
 // MaterializeToS3 projects a registry image into S3 boot artifacts under a
-// release tag. It pulls the content-tagged image, mounts its rootfs, and runs
-// the S3 publisher's extraction (SquashFS + kernel + initramfs) unchanged — a
-// re-package of already-tested bytes, never a rebuild.
+// release tag, at every destination in dsts. It pulls the content-tagged image
+// once, mounts its rootfs, and runs each S3 publisher's extraction (SquashFS +
+// kernel + initramfs) unchanged — a re-package of already-tested bytes, never a
+// rebuild. Give the publishers a shared s3.SquashCache to build the SquashFS
+// once for all of them.
 //
-// dst is a constructed S3 publisher carrying the target bucket/prefix/arch and
-// credentials; name is passed through to Publish; release is the tag the S3
-// object layout is keyed under. Labels are nil — the S3 publisher does not apply
-// OCI labels.
+// Each dst is a constructed S3 publisher carrying the target bucket/prefix/arch
+// and credentials; name is passed through to the publisher; release is the tag
+// the S3 object layout is keyed under. Whether each includes the SquashFS image
+// is controlled by its promoteSquashfs field set at construction time.
 //
-// Whether to include the SquashFS image is controlled by the S3 publisher's
-// promoteSquashfs field set at construction time.
+// Published S3 objects are never overwritten, and there is no force: hosts
+// mount them directly. A destination that already holds this release from
+// src's content tag is done, and is skipped before the (expensive) squashfs;
+// one holding anything else under the release fails with s3.ErrOverwrite. A
+// destination with only some of the release (an interrupted promote) gets the
+// rest. A destination with includeKernelVersion=true needs the kernel version
+// to find the release's keys, so when any does, the image is pulled first to
+// extract it.
 //
-// When force is false and the release is already materialized, it fails rather
-// than overwriting. When the S3 publisher has includeKernelVersion=true,
-// the kernel version is needed to probe the correct keys,
-// so the container is pulled first to extract it, then Exists
-// is called with that version.
-func MaterializeToS3(ctx context.Context, src RegistrySource, dst publisher.Publisher, name, release string, force bool) error {
+// Destinations succeed or fail independently: the result holds one error per
+// destination, aligned with dsts, nil for each that succeeded.
+func MaterializeToS3(ctx context.Context, src RegistrySource, dsts []*s3pub.S3Publisher, name, release string) []error {
 	log := slog.With("component", "promote", "source", src.Ref(), "release", release)
+	errs := make([]error, len(dsts))
 
-	var includeKernelVersion bool
+	// Pull + mount the tested image, at most once. NewContainer returns a
+	// generic container.Container whose MountPath() is all the S3 publisher
+	// needs, so it cannot tell (and does not care) that this rootfs came from a
+	// registry pull rather than a fresh build.
 	var c container.Container
-	var err error
-	if s3Pub, ok := dst.(interface{ IncludeKernelVersion() bool }); ok && s3Pub.IncludeKernelVersion() {
-		includeKernelVersion = true
-	}
-	if !force && includeKernelVersion {
-		// Pull the container upfront so we can discover the kernel version when
-		// needed for existence checking.
-		c, err = buildah.NewContainer(ctx, src.Ref(), src.TLSVerify)
-		if err != nil {
+	defer func() {
+		if c != nil {
+			c.Delete()
+		}
+	}()
+	pull := func() error {
+		if c != nil {
+			return nil
+		}
+		var err error
+		if c, err = buildah.NewContainer(ctx, src.Ref(), src.TLSVerify); err != nil {
 			return fmt.Errorf("pull source image %s: %w", src.Ref(), err)
 		}
-		defer c.Delete()
+		return nil
 	}
 
-	if !force {
-		var kver string
-		if includeKernelVersion {
-			kver, err = extractKernelVersion(c.MountPath())
-			if err != nil {
-				return fmt.Errorf("extract kernel version: %w", err)
+	var kver string
+	var kverErr error
+	if slices.ContainsFunc(dsts, (*s3pub.S3Publisher).IncludeKernelVersion) {
+		if kverErr = pull(); kverErr == nil {
+			if kver, kverErr = extractKernelVersion(c.MountPath()); kverErr != nil {
+				kverErr = fmt.Errorf("extract kernel version: %w", kverErr)
 			}
 		}
-		exists, err := dst.Exists(ctx, name, []string{release}, kver)
-		if err != nil {
-			return fmt.Errorf("check destination: %w", err)
-		}
-		if exists {
-			return fmt.Errorf("release %q already materialized in s3 (use --force to overwrite)", release)
-		}
 	}
 
-	log.Info("materializing registry image to s3")
-
-	// The container is already created above when not forcing and includeKernelVersion=true
-	if force || !includeKernelVersion {
-		// Pull + mount the tested image. NewContainer returns a generic
-		// container.Container whose MountPath() is all the S3 publisher needs, so it
-		// cannot tell (and does not care) that this rootfs came from a registry pull
-		// rather than a fresh build.
-		c, err = buildah.NewContainer(ctx, src.Ref(), src.TLSVerify)
-		if err != nil {
-			return fmt.Errorf("pull source image %s: %w", src.Ref(), err)
+	pending := make([]int, 0, len(dsts))
+	for i, dst := range dsts {
+		if dst.IncludeKernelVersion() && kverErr != nil {
+			errs[i] = kverErr
+			continue
 		}
-		defer c.Delete()
+		done, err := dst.Materialized(ctx, release, src.Tag, kver)
+		switch {
+		case err != nil:
+			errs[i] = fmt.Errorf("check destination: %w", err)
+		case done:
+			log.Info("release already materialized from this content tag; nothing to do")
+		default:
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) == 0 {
+		return errs
 	}
 
-	if err := dst.Publish(ctx, c, name, []string{release}, nil); err != nil {
-		return fmt.Errorf("publish %q to s3: %w", release, err)
+	log.Info("materializing registry image to s3", "destinations", len(pending))
+
+	if err := pull(); err != nil {
+		for _, i := range pending {
+			errs[i] = err
+		}
+		return errs
+	}
+
+	for _, i := range pending {
+		if err := dsts[i].PublishRelease(ctx, c, name, release, src.Tag); err != nil {
+			errs[i] = fmt.Errorf("publish %q to s3: %w", release, err)
+		}
 	}
 
 	log.Info("materialized to s3")
-	return nil
+	return errs
 }
 
 // extractKernelVersion reads /boot from the mounted image and returns the
 // kernel version of the default kernel (or highest if no default link exists).
 func extractKernelVersion(mountPath string) (string, error) {
-	return s3.FindBootKernelVersion(mountPath)
+	return s3pub.FindBootKernelVersion(mountPath)
 }
 
 // MaterializeToSquashfs projects a registry image into a local SquashFS file
@@ -274,4 +305,46 @@ func MaterializeToSquashfs(ctx context.Context, src RegistrySource, dst publishe
 
 	log.Info("materialized to squashfs")
 	return nil
+}
+
+// CopyStagedToS3 promotes a release from build-time staged boot artifacts:
+// staged holds them under the content tag, and they are server-side copied to
+// dst under the release tag. It reports false (and no error) when there is
+// nothing complete to copy — staged is nil, or any of the three artifacts is
+// missing under contentTag, or dst has include-kernel-version, whose keys need
+// the kernel version the staged keys don't record — so the caller can fall
+// back to MaterializeToS3.
+//
+// staged and dst come from the same publish block, so they share an endpoint
+// and credentials; a copy within one S3 service needs nothing else.
+//
+// As with MaterializeToS3, nothing published is overwritten: objects already
+// copied from contentTag are skipped, and a release holding anything else
+// fails with s3.ErrOverwrite.
+func CopyStagedToS3(ctx context.Context, staged, dst *s3pub.S3Publisher, contentTag, release string) (bool, error) {
+	if staged == nil {
+		return false, nil
+	}
+	log := slog.With("component", "promote", "content_tag", contentTag, "release", release)
+
+	if dst.IncludeKernelVersion() {
+		log.Info("include-kernel-version needs the image's kernel version; materializing from the registry")
+		return false, nil
+	}
+
+	complete, err := staged.Complete(ctx, contentTag)
+	if err != nil {
+		return false, fmt.Errorf("check staged artifacts: %w", err)
+	}
+	if !complete {
+		log.Info("no complete staged artifacts; materializing from the registry")
+		return false, nil
+	}
+
+	log.Info("copying staged artifacts to s3 release")
+	if err := dst.CopyFrom(ctx, staged, contentTag, release); err != nil {
+		return false, fmt.Errorf("copy staged %q to %q: %w", contentTag, release, err)
+	}
+	log.Info("copied staged artifacts to s3 release")
+	return true, nil
 }
