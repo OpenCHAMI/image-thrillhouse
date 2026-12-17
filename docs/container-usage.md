@@ -42,6 +42,37 @@ For S3 publish targets, add credentials:
 | `-v ...:/config.yaml:Z` | Mounts the config (`:Z` for SELinux relabeling) |
 | `-v ...:/output:Z` | Mounts the output directory for SquashFS images |
 
+## APT archive cache in CI
+
+For parent builds using the APT backend, pass `--apt-archive-cache` with the
+absolute path of an existing directory visible to the Thrillhouse process.
+For example, add `-v /srv/runner/apt/jammy-amd64:/apt-cache` to the builder's
+container invocation and pass `--apt-archive-cache /apt-cache` to
+`image-thrillhouse build`. Create the host directory with permissions that
+match the builder's user mapping.
+
+Thrillhouse mounts the directory for the package install invocation. APT
+still refreshes repository metadata, verifies packages, and runs installs
+normally. The cache contains downloaded archives and is outside the image
+layer. The cache is opt-in and has no effect on other package managers.
+
+- **Persistent Docker or Podman runner.** Use a runner-managed bind mount
+  or named volume. Choose a stable directory for each distribution release,
+  architecture, repository configuration and trust boundary. Give busy
+  concurrent workers separate cache directories if they regularly overlap.
+- **Kubernetes job pods.** A per-pod volume can serve multiple builds within
+  one job. Reuse across replacement pods needs a PVC that outlives the pod
+  and can be mounted by later jobs, or CI cache restore and save around a
+  job-local directory. Per-worker PVCs avoid shared write contention. Use a
+  shared volume only if its filesystem reliably supports advisory file
+  locks across the runner nodes. With CI cache restore and save, measure
+  the transfer and extraction time alongside the build.
+
+Thrillhouse falls back to the ordinary install when the cache lock is busy
+or unavailable. Use a directory controlled by the runner and keep separate
+caches for jobs with different trust levels. Manage cache size and eviction
+outside active builds.
+
 ## Storage and cleanup in CI
 
 A build writes more to container storage than the image it produces, and not
