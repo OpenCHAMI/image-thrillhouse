@@ -39,6 +39,7 @@ type Builder struct {
 	backend      backend.Backend
 	newContainer func(context.Context, string, bool) (container.Container, error)
 	publishers   []publisher.Publisher
+	stagers      []publisher.Publisher
 	skipIfExists bool
 
 	pruneParent bool               // remove the base image afterwards if this run pulled it
@@ -76,6 +77,22 @@ func (b *Builder) SetPruneParent(v bool) {
 	b.pruneParent = v
 }
 
+// SetStagers sets publishers that stage artifacts for a later `promote` (see
+// config.Publish.StagePrefix). They run after the regular publishers and are
+// best-effort: a failure warns rather than failing the build, since promote
+// can always materialize from the registry instead. They are not part of the
+// skip-if-exists probe either — a build is complete without them, and
+// rebuilding an image only to stage it would replace the tested image in the
+// registry.
+func (b *Builder) SetStagers(p []publisher.Publisher) {
+	b.stagers = p
+}
+
+// discarder is a stager that can remove what it staged for a tag.
+type discarder interface {
+	Discard(ctx context.Context, tag string) error
+}
+
 // SetSkipIfExists toggles the skip-if-exists guard. When true, Build will
 // poll every configured publisher's Exists() before doing any work, and skip
 // the whole build (no container created, no commands run, no publish) when
@@ -103,6 +120,7 @@ func (b *Builder) Build(ctx context.Context) error {
 		"backend", b.cfg.Layer.Manager.Name,
 		"tags", b.cfg.Meta.Tags,
 		"publishers", publisherNames(b.publishers),
+		"stagers", publisherNames(b.stagers),
 		"config", b.cfgPath,
 	)
 
@@ -220,6 +238,7 @@ func (b *Builder) Build(ctx context.Context) error {
 			return fmt.Errorf("publish %T: %w", p, err)
 		}
 	}
+	b.stage(ctx, c, imageLabels)
 
 	log.Info("build complete",
 		"name", b.cfg.Meta.Name,
@@ -227,6 +246,26 @@ func (b *Builder) Build(ctx context.Context) error {
 		"duration", time.Since(buildStart).Round(time.Millisecond),
 	)
 	return nil
+}
+
+// stage runs the stagers, warning on failure. A failed stage is discarded when
+// the stager supports it: a complete set left by an earlier build of the same
+// tag would otherwise be promoted instead of what this build pushed.
+func (b *Builder) stage(ctx context.Context, c container.Container, imageLabels map[string]string) {
+	log := slog.With("component", "builder")
+	for _, p := range b.stagers {
+		err := p.Publish(ctx, c, b.cfg.Meta.Name, b.cfg.Meta.Tags, imageLabels)
+		if err == nil {
+			continue
+		}
+		log.Warn("staging failed; promote will materialize from the registry instead",
+			"stager", fmt.Sprintf("%T", p), "error", err)
+		if d, ok := p.(discarder); ok && len(b.cfg.Meta.Tags) > 0 {
+			if err := d.Discard(ctx, b.cfg.Meta.Tags[0]); err != nil {
+				log.Warn("discard failed staging", "stager", fmt.Sprintf("%T", p), "error", err)
+			}
+		}
+	}
 }
 
 // prunePulledParent removes the base image from local container storage when

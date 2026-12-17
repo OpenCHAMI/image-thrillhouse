@@ -59,7 +59,7 @@ var (
 	// promote-specific flags
 	releaseTag   string   // Human-readable tag to publish under (e.g. release-0.0.1)
 	toTypes      []string // Promotion targets: registry (retag) and/or s3 (materialize)
-	forcePromote bool     // Overwrite an existing release artifact instead of failing
+	forcePromote bool     // Overwrite an existing registry release tag or squashfs image instead of failing
 	dryRun       bool     // Resolve and print actions without contacting the target
 )
 
@@ -298,8 +298,73 @@ func newPublishers(publishes []config.Publish, arch string) ([]publisher.Publish
 	return publishers, nil
 }
 
+// newStagers constructs the publishers a build stages artifacts to for a later
+// promote: one per promote-only s3 block with a stage-prefix. See
+// builder.SetStagers for how they differ from regular publishers.
+//
+// A block whose S3 credentials are missing is not staged, with a warning
+// rather than a failure: staging is optional, and CI often withholds
+// credentials from unprotected (e.g. merge request) pipelines that still need
+// to build.
+func newStagers(publishes []config.Publish, arch string) ([]publisher.Publisher, error) {
+	var stagers []publisher.Publisher
+	for _, p := range publishes {
+		if p.StagePrefix == "" {
+			continue
+		}
+		if accessEnv, secretEnv := p.S3CredentialEnv(); os.Getenv(accessEnv) == "" || os.Getenv(secretEnv) == "" {
+			slog.Warn("S3 credentials not set; not staging artifacts for promote",
+				"url", p.URL, "stage_prefix", p.StagePrefix,
+				"access_env", accessEnv, "secret_env", secretEnv)
+			continue
+		}
+		pub, err := newStagedS3Publisher(p, arch)
+		if err != nil {
+			return nil, err
+		}
+		if pub != nil {
+			stagers = append(stagers, pub)
+		}
+	}
+	return stagers, nil
+}
+
+// shareSquashFS gives every S3 publisher in the given sets one SquashCache, so a
+// build that publishes or stages to several S3 services builds its SquashFS
+// once. The caller closes the cache once the build is done.
+func shareSquashFS(sets ...[]publisher.Publisher) *s3pub.SquashCache {
+	squash := s3pub.NewSquashCache()
+	for _, set := range sets {
+		for _, p := range set {
+			if pub, ok := p.(*s3pub.S3Publisher); ok {
+				pub.WithSquashCache(squash)
+			}
+		}
+	}
+	return squash
+}
+
+// newStagedS3Publisher constructs the S3 publisher for a block's staging area:
+// the same endpoint and bucket, keyed under stage-prefix. It returns nil for a
+// block that doesn't stage. Build writes through it and promote copies from it,
+// so both agree on where staged artifacts live.
+func newStagedS3Publisher(p config.Publish, arch string) (*s3pub.S3Publisher, error) {
+	if p.Type != "s3" || !p.PromoteOnly || p.StagePrefix == "" {
+		return nil, nil
+	}
+	staged := p
+	staged.Prefix = p.StagePrefix
+	pub, err := newS3Publisher(staged, arch, true)
+	if err != nil {
+		return nil, err
+	}
+	// Nothing mounts staged artifacts, so a rebuild may replace them.
+	return pub.AllowOverwrite(), nil
+}
+
 // newS3Publisher constructs an S3 publisher from a publish block for the given
-// arch, reading credentials from S3_ACCESS/S3_SECRET. Shared by build's
+// arch, reading credentials from the block's access-env/secret-env variables
+// (S3_ACCESS/S3_SECRET by default). Shared by build's
 // newPublishers and promote's OCI->S3 path so required-field validation, the
 // key layout, and credential handling stay in one place.
 //
@@ -312,10 +377,11 @@ func newS3Publisher(p config.Publish, arch string, buildTime bool) (*s3pub.S3Pub
 	if p.Bucket == "" {
 		return nil, fmt.Errorf("s3 publisher requires bucket")
 	}
-	accessKey := os.Getenv("S3_ACCESS")
-	secretKey := os.Getenv("S3_SECRET")
+	accessEnv, secretEnv := p.S3CredentialEnv()
+	accessKey := os.Getenv(accessEnv)
+	secretKey := os.Getenv(secretEnv)
 	if accessKey == "" || secretKey == "" {
-		return nil, fmt.Errorf("s3 publisher requires S3_ACCESS and S3_SECRET environment variables")
+		return nil, fmt.Errorf("s3 publisher for %s requires %s and %s environment variables", p.URL, accessEnv, secretEnv)
 	}
 	// Build-time always includes rootfs; promote respects the flag.
 	promoteSquashfs := true
@@ -649,6 +715,22 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 	}
 
 	var failures []error
+	s3Failed := func(t target, dest string, err error) {
+		log.Error("promote failed", "layer", t.concrete, "arch", t.arch, "dest", dest, "error", err)
+		failures = append(failures, fmt.Errorf("arch %s -> %s: %w", t.arch, dest, err))
+	}
+
+	// s3 destinations nothing was staged for, by concrete layer. Each layer is
+	// materialized once for all of them, after the loop: one pull and one
+	// SquashFS however many S3 services it goes to.
+	type materialization struct {
+		t    target
+		dst  *s3pub.S3Publisher
+		dest string
+	}
+	var unstaged []string // concrete layers, in target order
+	pending := map[string][]materialization{}
+
 	for _, t := range targets {
 		switch t.typ {
 		case "registry":
@@ -679,8 +761,8 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 				"release", releaseTag,
 				"bucket", t.block.Bucket,
 				"prefix", t.block.Prefix,
+				"stage_prefix", t.block.StagePrefix,
 				"arch", t.arch,
-				"force", forcePromote,
 				"dry_run", dryRun,
 			)
 			if dryRun {
@@ -691,13 +773,25 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 			if err != nil {
 				// A configured-but-invalid publisher is a failure, not a skip,
 				// but it must not withhold the remaining destinations.
-				log.Error("promote failed", "layer", t.concrete, "arch", t.arch, "dest", s3Dest, "error", err)
-				failures = append(failures, fmt.Errorf("arch %s -> %s: %w", t.arch, s3Dest, err))
+				s3Failed(t, s3Dest, err)
 				continue
 			}
-			if err := promote.MaterializeToS3(ctx, t.src, dst, t.cfg.Meta.Name, releaseTag, forcePromote); err != nil {
-				log.Error("promote failed", "layer", t.concrete, "arch", t.arch, "dest", s3Dest, "error", err)
-				failures = append(failures, fmt.Errorf("arch %s -> %s: %w", t.arch, s3Dest, err))
+			// Copy what the build staged when it can; that skips the pull and
+			// SquashFS entirely. Otherwise materialize from the registry below.
+			staged, err := newStagedS3Publisher(t.block, t.arch)
+			copied := false
+			if err == nil {
+				copied, err = promote.CopyStagedToS3(ctx, staged, dst, t.src.Tag, releaseTag)
+			}
+			if err != nil {
+				s3Failed(t, s3Dest, err)
+				continue
+			}
+			if !copied {
+				if _, ok := pending[t.concrete]; !ok {
+					unstaged = append(unstaged, t.concrete)
+				}
+				pending[t.concrete] = append(pending[t.concrete], materialization{t: t, dst: dst, dest: s3Dest})
 			}
 		case "squashfs":
 			log.Info("promote resolved",
@@ -723,6 +817,27 @@ func promoteLayer(ctx context.Context, dag *manifest.DAG, cliVars map[string]int
 			if err := promote.MaterializeToSquashfs(ctx, t.src, dst, t.cfg.Meta.Name, releaseTag, forcePromote); err != nil {
 				log.Error("promote failed", "layer", t.concrete, "arch", t.arch, "dest", "squashfs", "error", err)
 				failures = append(failures, fmt.Errorf("arch %s -> squashfs %s: %w", t.arch, t.block.Path, err))
+			}
+		}
+	}
+
+	for _, concrete := range unstaged {
+		group := pending[concrete]
+		squash := s3pub.NewSquashCache()
+		dsts := make([]*s3pub.S3Publisher, len(group))
+		for i, m := range group {
+			dsts[i] = m.dst.WithSquashCache(squash)
+		}
+		// Every s3 target of a concrete layer sources from the same registry
+		// image (the layer's first registry block), so any one's src will do.
+		first := group[0].t
+		errs := promote.MaterializeToS3(ctx, first.src, dsts, first.cfg.Meta.Name, releaseTag)
+		if err := squash.Close(); err != nil {
+			log.Warn("remove squashfs", "layer", concrete, "error", err)
+		}
+		for i, err := range errs {
+			if err != nil {
+				s3Failed(group[i].t, group[i].dest, err)
 			}
 		}
 	}
@@ -835,7 +950,7 @@ func init() {
 	// rather than replaced by the flag, so `--to s3` would silently mean
 	// "registry and s3". The registry default is applied in resolveTargetTypes.
 	promoteCmd.Flags().StringArrayVar(&toTypes, "to", nil, "promotion target: registry (retag), s3 (materialize), or squashfs (materialize); repeatable (default registry)")
-	promoteCmd.Flags().BoolVar(&forcePromote, "force", false, "overwrite an existing release (registry tag or s3 objects) instead of failing")
+	promoteCmd.Flags().BoolVar(&forcePromote, "force", false, "overwrite an existing registry release tag or squashfs image instead of failing (s3 releases are never overwritten)")
 	promoteCmd.Flags().BoolVar(&dryRun, "dry-run", false, "resolve and print actions without contacting the target")
 
 	// Register all subcommands under the root command
@@ -943,8 +1058,16 @@ func runBuild(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("publishers: %w", err)
 	}
+	stagers, err := newStagers(cfg.Publish, "")
+	if err != nil {
+		return fmt.Errorf("stagers: %w", err)
+	}
+
+	squash := shareSquashFS(p, stagers)
+	defer squash.Close()
 
 	bldr := builder.New(cfg, cfgPath, b, p)
+	bldr.SetStagers(stagers)
 	bldr.SetSkipIfExists(skipIfExists)
 	bldr.SetPruneParent(pruneParent)
 	return bldr.Build(ctx)
@@ -997,8 +1120,16 @@ func buildLayer(
 	if err != nil {
 		return fmt.Errorf("publishers: %w", err)
 	}
+	stagers, err := newStagers(cfg.Publish, layer.Arch)
+	if err != nil {
+		return fmt.Errorf("stagers: %w", err)
+	}
+
+	squash := shareSquashFS(p, stagers)
+	defer squash.Close()
 
 	bldr := builder.New(cfg, configPath, b, p)
+	bldr.SetStagers(stagers)
 	bldr.SetSkipIfExists(skipIfExists)
 	bldr.SetPruneParent(pruneParent)
 	return bldr.Build(ctx)
