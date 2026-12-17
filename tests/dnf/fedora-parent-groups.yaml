@@ -1,0 +1,27 @@
+meta:
+  name: fedora-parent-groups
+  tags:
+    - "44-groups"
+  from: docker://quay.io/fedora/fedora:44
+
+layer:
+  manager:
+    name: dnf
+    options:
+      install-weak-deps: "false"
+  actions:
+    install:
+      pre_install:
+        - run: |
+            LC_ALL=C dnf --version | grep libdnf5
+            if rpm -q rpm-build; then
+              echo "rpm-build must be absent from the parent image" >&2
+              exit 1
+            fi
+      groups:
+        - rpm-development-tools
+    commands:
+      - run: rpm -q rpm-build
+
+publish:
+  - type: local

@@ -21,7 +21,7 @@ func packageCacheCommand(cmd []string) []string {
 				"-o", "APT::Keep-Downloaded-Packages=true"}, cmd[1:]...)
 		}
 	case "dnf":
-		if slices.Contains(cmd[1:], "install") || slices.Contains(cmd[1:], "groupinstall") || slices.Contains(cmd[1:], "module") {
+		if slices.Contains(cmd[1:], "install") || slices.Contains(cmd[1:], "module") {
 			// DNF 5 distinguishes its system cache from the user cache.
 			// Pass argv positionally so package names are never shell code.
 			const script = `cache_dir=$1
