@@ -50,25 +50,30 @@ printf '%s\n' "$@"
 	}
 
 	cases := []struct {
-		version, transaction string
-		extra                []string
+		version     string
+		transaction []string
+		extra       []string
 	}{
-		{"4.22.0", "install", nil},
-		{"libdnf5 version 5.2.0", "groupinstall", []string{"--setopt=system_cachedir=" + packageCacheTarget}},
-		{"4.22.0", "module", nil},
+		{"4.22.0", []string{"install", "-y", "vim"}, nil},
+		{"libdnf5 version 5.2.0", []string{"group", "install", "-y", "Development Tools"}, []string{"--setopt=system_cachedir=" + packageCacheTarget}},
+		{"4.22.0", []string{"module", "-y", "enable", "nodejs:18"}, nil},
 	}
 	for _, tc := range cases {
-		argv := packageCacheCommand([]string{"dnf", "-q", tc.transaction, "-y", "package name"})
+		argv := packageCacheCommand(append([]string{"dnf", "-q"}, tc.transaction...))
+		if len(argv) == 0 {
+			t.Fatalf("%s %q: missing cache command", tc.version, tc.transaction)
+		}
 		command := exec.Command(argv[0], argv[1:]...)
 		command.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "DNF_TEST_VERSION="+tc.version)
 		output, err := command.CombinedOutput()
 		if err != nil {
-			t.Fatalf("%s %s: %v: %s", tc.version, tc.transaction, err, output)
+			t.Fatalf("%s %q: %v: %s", tc.version, tc.transaction, err, output)
 		}
 		want := append([]string{"--setopt=cachedir=" + packageCacheTarget, "--setopt=keepcache=True"}, tc.extra...)
-		want = append(want, "-q", tc.transaction, "-y", "package name")
+		want = append(want, "-q")
+		want = append(want, tc.transaction...)
 		if got := strings.Split(strings.TrimSuffix(string(output), "\n"), "\n"); !reflect.DeepEqual(got, want) {
-			t.Errorf("%s %s: got %q, want %q", tc.version, tc.transaction, got, want)
+			t.Errorf("%s %q: got %q, want %q", tc.version, tc.transaction, got, want)
 		}
 	}
 }

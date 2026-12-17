@@ -5,6 +5,7 @@
 package dnf
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/openchami/image-thrillhouse/internal/config"
@@ -242,6 +243,28 @@ func TestInstallRootCommandsStructure(t *testing.T) {
 	}
 	if !hasInstallRoot {
 		t.Error("Expected --installroot flag for scratch builds")
+	}
+}
+
+func TestGroupInstallCommands(t *testing.T) {
+	backend := New(nil)
+	group := "Development Tools"
+	rootPath := "/mnt/container"
+	install := config.Install{Groups: []string{group}}
+
+	for _, tc := range []struct {
+		name string
+		cmds [][]string
+		want []string
+	}{
+		{"parent", backend.InstallCommands(install), []string{"dnf", "-q", "group", "install", "-y", group}},
+		{"scratch", backend.InstallRootCommands(install, rootPath), []string{"dnf", "-q", "--setopt=tsflags=nodocs", "--installroot", rootPath, "group", "install", "-y", group}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.cmds) != 1 || !slices.Equal(tc.cmds[0], tc.want) {
+				t.Errorf("got %q, want one command %q", tc.cmds, tc.want)
+			}
+		})
 	}
 }
 

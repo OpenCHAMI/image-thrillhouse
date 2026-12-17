@@ -124,7 +124,7 @@ func (d *DnfBackend) InstallCommands(install config.Install) [][]string {
 		cmd := make([]string, 0, 10+len(install.Groups))
 		cmd = append(cmd, "dnf", "-q")
 		cmd = d.addOptionFlags(cmd)
-		cmd = append(cmd, "groupinstall", "-y")
+		cmd = append(cmd, "group", "install", "-y")
 		cmd = append(cmd, install.Groups...)
 		cmds = append(cmds, cmd)
 	}
@@ -187,7 +187,7 @@ func (d *DnfBackend) InstallRootCommands(install config.Install, rootPath string
 		cmd = append(cmd, "dnf", "-q")
 		cmd = d.addOptionFlags(cmd)
 		cmd = append(cmd, "--setopt=tsflags=nodocs")
-		cmd = append(cmd, "--installroot", rootPath, "groupinstall", "-y")
+		cmd = append(cmd, "--installroot", rootPath, "group", "install", "-y")
 		cmd = append(cmd, install.Groups...)
 		cmds = append(cmds, cmd)
 	}
