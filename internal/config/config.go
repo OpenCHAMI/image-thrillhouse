@@ -259,6 +259,46 @@ type Publish struct {
 	// (default), files are named generically (vmlinuz, initramfs.img). When true,
 	// files include the kernel version (e.g., vmlinuz-5.14.0-427, initramfs-5.14.0-427.img).
 	IncludeKernelVersion *bool `yaml:"include-kernel-version"`
+
+	// Compression is an ordered preference list of layer compressions for the
+	// registry publisher. Each entry is tried in turn; the next one is used
+	// only when the registry rejects the pushed manifest (for example, a
+	// registry that does not accept zstd layers). An empty list keeps the
+	// containers/image default (gzip). Registry only.
+	Compression []Compression `yaml:"compression"`
+}
+
+// Layer compression formats accepted by Compression.Format. These are the only
+// layer compressions the OCI image spec defines; registry destinations always
+// compress, so there is no "none".
+const (
+	CompressionGzip = "gzip"
+	CompressionZstd = "zstd"
+)
+
+// compressionLevelRange is the accepted Compression.Level range per format.
+var compressionLevelRange = map[string][2]int{
+	CompressionGzip: {1, 9},
+	CompressionZstd: {1, 22},
+}
+
+// Compression selects the algorithm and, optionally, the level used to
+// compress newly built layers on a registry push. Parent layers that already
+// exist in the registry are reused as-is, whatever their compression.
+type Compression struct {
+	Format string `yaml:"format"`
+	// Level is the algorithm's compression level: 1-9 for gzip, 1-22 for zstd
+	// (the zstd encoder maps levels below 3 to its fastest setting). Nil uses
+	// the algorithm's default.
+	Level *int `yaml:"level"`
+}
+
+// String renders the compression for logs, e.g. "zstd" or "zstd:1".
+func (c Compression) String() string {
+	if c.Level == nil {
+		return c.Format
+	}
+	return fmt.Sprintf("%s:%d", c.Format, *c.Level)
 }
 
 // Used for switch-case so I can make things easier add in the future
