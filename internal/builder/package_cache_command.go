@@ -24,11 +24,13 @@ func packageCacheCommand(cmd []string) []string {
 		if slices.Contains(cmd[1:], "install") || slices.Contains(cmd[1:], "groupinstall") || slices.Contains(cmd[1:], "module") {
 			// DNF 5 distinguishes its system cache from the user cache.
 			// Pass argv positionally so package names are never shell code.
-			const script = `case "$(LC_ALL=C dnf --version)" in
-  *libdnf5*) set -- "$1" "--setopt=system_cachedir=$1" "${@:2}" ;;
+			const script = `cache_dir=$1
+shift
+case "$(LC_ALL=C dnf --version)" in
+  *libdnf5*) set -- "--setopt=system_cachedir=$cache_dir" "$@" ;;
 esac
-exec dnf "--setopt=cachedir=$1" --setopt=keepcache=True "${@:2}"`
-			return append([]string{"bash", "-c", script, "thrillhouse-dnf-cache", packageCacheTarget}, cmd[1:]...)
+exec dnf "--setopt=cachedir=$cache_dir" --setopt=keepcache=True "$@"`
+			return append([]string{"sh", "-c", script, "thrillhouse-dnf-cache", packageCacheTarget}, cmd[1:]...)
 		}
 	case "zypper":
 		if slices.Contains(cmd[1:], "install") {
