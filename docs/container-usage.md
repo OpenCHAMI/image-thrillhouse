@@ -42,19 +42,25 @@ For S3 publish targets, add credentials:
 | `-v ...:/config.yaml:Z` | Mounts the config (`:Z` for SELinux relabeling) |
 | `-v ...:/output:Z` | Mounts the output directory for SquashFS images |
 
-## APT archive cache in CI
+## Package cache in CI
 
-For parent builds using the APT backend, pass `--apt-archive-cache` with the
+For parent builds using APT, DNF or Zypper, pass `--package-cache-dir` with the
 absolute path of an existing directory visible to the Thrillhouse process.
-For example, add `-v /srv/runner/apt/jammy-amd64:/apt-cache` to the builder's
-container invocation and pass `--apt-archive-cache /apt-cache` to
+For example, add `-v /srv/runner/packages/jammy-amd64:/package-cache` to the builder's
+container invocation and pass `--package-cache-dir /package-cache` to
 `image-thrillhouse build`. Create the host directory with permissions that
 match the builder's user mapping.
 
-Thrillhouse mounts the directory for the package install invocation. APT
-still refreshes repository metadata, verifies packages, and runs installs
-normally. The cache contains downloaded archives and is outside the image
-layer. The cache is opt-in and has no effect on other package managers.
+Thrillhouse uses a separate subdirectory for each backend and mounts it during
+package transactions. Package managers keep their existing repository
+verification and metadata refresh policies. APT and Zypper cache downloaded
+packages, while DNF can also retain repository metadata. The mounted data
+stays outside the image layer. Scratch builds and other backends do not use
+the cache.
+
+Zypper uses libzypp's `.keep_packages` support. On older libzypp versions
+that predate this feature, set `keeppackages=1` in the applicable repository
+configuration to retain downloaded RPMs.
 
 - **Persistent Docker or Podman runner.** Use a runner-managed bind mount
   or named volume. Choose a stable directory for each distribution release,

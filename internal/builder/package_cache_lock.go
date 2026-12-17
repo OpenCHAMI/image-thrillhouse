@@ -12,9 +12,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The lock is outside APT's own archive locks. A busy cache is treated as a
+// The lock is outside the package manager's own cache locks. A busy cache is treated as a
 // miss, so jobs can proceed in parallel. Never unlink a live lock file.
-func tryAPTArchiveLock(dir string) (*os.File, error) {
+func tryPackageCacheLock(dir string) (*os.File, error) {
 	lock, err := os.OpenFile(filepath.Join(dir, ".thrillhouse.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err

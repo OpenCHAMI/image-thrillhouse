@@ -40,7 +40,7 @@ type Builder struct {
 	newContainer    func(context.Context, string, bool) (container.Container, error)
 	publishers      []publisher.Publisher
 	skipIfExists    bool
-	aptArchiveCache string
+	packageCacheDir string
 
 	pruneParent bool               // remove the base image afterwards if this run pulled it
 	pruneImage  func(string) error // seam for tests; defaults to buildah.PruneImage
@@ -64,23 +64,22 @@ func New(cfg *config.Config, cfgPath string, b backend.Backend, p []publisher.Pu
 	}
 }
 
-// SetAPTArchiveCache configures a build-host directory for downloaded APT
-// archives. Other package managers do not use it.
-func (b *Builder) SetAPTArchiveCache(path string) error {
-	if path == "" || b.cfg.Layer.Manager.Name != "apt" {
+// SetPackageCacheDir configures a build-host directory for parent installs.
+func (b *Builder) SetPackageCacheDir(path string) error {
+	if path == "" || b.cfg.Meta.From == "scratch" || !b.backend.SupportsParentInstall() {
 		return nil
 	}
 	if !filepath.IsAbs(path) {
-		return fmt.Errorf("APT archive cache path must be absolute: %q", path)
+		return fmt.Errorf("package cache path must be absolute: %q", path)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("APT archive cache: %w", err)
+		return fmt.Errorf("package cache: %w", err)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("APT archive cache is not a directory: %q", path)
+		return fmt.Errorf("package cache is not a directory: %q", path)
 	}
-	b.aptArchiveCache = path
+	b.packageCacheDir = filepath.Join(path, b.cfg.Layer.Manager.Name)
 	return nil
 }
 

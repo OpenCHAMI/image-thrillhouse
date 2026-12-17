@@ -6,15 +6,15 @@ package builder
 
 import "testing"
 
-func TestAPTArchiveLockIsNonblockingAndReusable(t *testing.T) {
+func TestPackageCacheLockIsNonblockingAndReusable(t *testing.T) {
 	dir := t.TempDir()
-	first, err := tryAPTArchiveLock(dir)
+	first, err := tryPackageCacheLock(dir)
 	if err != nil || first == nil {
 		t.Fatalf("acquire cache lock: lock=%v err=%v", first, err)
 	}
 	t.Cleanup(func() { _ = first.Close() })
 
-	contender, err := tryAPTArchiveLock(dir)
+	contender, err := tryPackageCacheLock(dir)
 	if err != nil || contender != nil {
 		t.Fatalf("expected a cache miss while locked: lock=%v err=%v", contender, err)
 	}
@@ -22,7 +22,7 @@ func TestAPTArchiveLockIsNonblockingAndReusable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	next, err := tryAPTArchiveLock(dir)
+	next, err := tryPackageCacheLock(dir)
 	if err != nil || next == nil {
 		t.Fatalf("reacquire cache lock: lock=%v err=%v", next, err)
 	}

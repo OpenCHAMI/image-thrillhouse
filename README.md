@@ -125,7 +125,7 @@ Once a content-tagged image has been built and tested, `promote` gives it a huma
 
 Build flags:
 
-- `--apt-archive-cache <path>` — reuse downloaded APT packages in parent builds. See [APT archive cache in CI](docs/container-usage.md#apt-archive-cache-in-ci).
+- `--package-cache-dir <path>` — reuse downloaded packages in APT, DNF and Zypper parent builds. See [Package cache in CI](docs/container-usage.md#package-cache-in-ci).
 - `--skip-if-exists` — skip the build when every configured publisher reports the image already exists.
 - `--prune-parent` — remove the base image from local container storage after the build, but only if this run pulled it. Recommended in CI; see [Storage and cleanup in CI](docs/container-usage.md#storage-and-cleanup-in-ci).
 
