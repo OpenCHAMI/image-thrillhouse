@@ -35,7 +35,9 @@ type fakeContainer struct {
 	RunScriptErr       error
 	CopyDirectoryErr   error
 	MountPathReturn    string
+	ArchReturn         string
 	PulledParent       string // image ID reported by PulledParentID ("" = nothing was pulled)
+	RunFn              func(ctx context.Context, cmd []string, mode container.RunMode, out container.OutputWriter, opts ...container.RunOption) error
 }
 
 // copyDirectoryCall records a single CopyDirectory invocation so builder
@@ -52,6 +54,9 @@ func (f *fakeContainer) Run(ctx context.Context, cmd []string, mode container.Ru
 	f.RunModes = append(f.RunModes, mode)
 	if len(cmd) > 0 {
 		f.Events = append(f.Events, "run:"+cmd[0])
+	}
+	if f.RunFn != nil {
+		return f.RunFn(ctx, cmd, mode, out, opts...)
 	}
 	if f.RunOutput != "" && out != nil {
 		_, _ = out.Write([]byte(f.RunOutput))
@@ -94,6 +99,7 @@ func (f *fakeContainer) PulledParentID() string                                 
 func (f *fakeContainer) GetName() string                                                  { return "fake" }
 func (f *fakeContainer) Delete()                                                          { f.Events = append(f.Events, "delete") }
 func (f *fakeContainer) MountPath() string                                                { return f.MountPathReturn }
+func (f *fakeContainer) Arch() string                                                     { return f.ArchReturn }
 func (f *fakeContainer) GetIsolation() define.Isolation                                   { return define.IsolationDefault }
 func (f *fakeContainer) CommitToRegistry(ctx context.Context, ref string, tls bool) error { return nil }
 

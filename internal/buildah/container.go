@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -606,6 +607,17 @@ func (c *Container) Delete() {
 // MountPath returns the host path where the container filesystem is mounted.
 func (c *Container) MountPath() string {
 	return c.mountPath
+}
+
+// Arch returns the target architecture of the container, falling back to the
+// host architecture when buildah does not report one.
+func (c *Container) Arch() string {
+	if c.Builder != nil {
+		if arch := c.Builder.Architecture(); arch != "" {
+			return arch
+		}
+	}
+	return runtime.GOARCH
 }
 
 func (c *Container) GetID() string {

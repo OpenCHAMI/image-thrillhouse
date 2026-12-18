@@ -31,6 +31,7 @@ type fakeContainer struct {
 }
 
 func (f *fakeContainer) MountPath() string { return f.mountPath }
+func (f *fakeContainer) Arch() string      { return "" }
 
 func (f *fakeContainer) Run(context.Context, []string, container.RunMode, container.OutputWriter, ...container.RunOption) error {
 	return nil
