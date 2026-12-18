@@ -150,6 +150,9 @@ type Container interface {
 	// MountPath is the host path the container filesystem is mounted at.
 	MountPath() string
 
+	// Arch returns the target architecture of the container image (e.g., "amd64", "arm64").
+	Arch() string
+
 	GetIsolation() define.Isolation
 
 	CommitToRegistry(ctx context.Context, ref string, tlsVerify bool) error
