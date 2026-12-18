@@ -1,6 +1,6 @@
 #!/bin/bash
 # DNF Test #2: Parent Image Build
-# Tests parent image functionality for DNF (builds on scratch image from test #1)
+# Tests parent image functionality for DNF, including DNF5 group installs.
 
 set -e
 
@@ -10,7 +10,7 @@ mkdir -p "$OUTPUT_DIR"
 
 echo "════════════════════════════════════════════════════════════════"
 echo "DNF Test #2: Parent Image Build"
-echo "Tests: DNF parent image builds (depends on test-dnf-scratch.sh)"
+echo "Tests: DNF parent image builds"
 echo "════════════════════════════════════════════════════════════════"
 echo ""
 
@@ -23,6 +23,11 @@ FAILED_TESTS=0
 run_test() {
     local test_name="$1"
     local config_file="$2"
+    shift 2
+
+    if [ "$#" -eq 0 ]; then
+        set -- image-thrillhouse build
+    fi
 
     TOTAL_TESTS=$((TOTAL_TESTS + 1))
     echo "[$TOTAL_TESTS] Testing: $test_name"
@@ -39,7 +44,7 @@ run_test() {
         -v "${OUTPUT_DIR}:/output:Z" \
         -e BUILDAH_ISOLATION=chroot \
         image-thrillhouse:test \
-        image-thrillhouse build --config "/tests/$config_file" --log-level info > "${OUTPUT_DIR}/${test_name}.log" 2>&1; then
+        "$@" --config "/tests/$config_file" --log-level info > "${OUTPUT_DIR}/${test_name}.log" 2>&1; then
         echo "  ✓ PASSED"
         PASSED_TESTS=$((PASSED_TESTS + 1))
         return 0
@@ -48,6 +53,24 @@ run_test() {
         FAILED_TESTS=$((FAILED_TESTS + 1))
         return 1
     fi
+}
+
+run_dnf5_group_tests() {
+    local config_file="dnf/fedora-parent-groups.yaml"
+
+    # Keep the initially empty cache inside the disposable builder container.
+    # shellcheck disable=SC2016  # Expand variables inside the builder's shell.
+    run_test "fedora-parent-groups-cached" "$config_file" sh -ec '
+        cache_dir=$(mktemp -d)
+        image-thrillhouse build --package-cache-dir "$cache_dir" "$@"
+        cached_rpm=$(find "$cache_dir" -type f -name "rpm-build-[0-9]*.rpm" -print -quit)
+        if [ -z "$cached_rpm" ]; then
+            echo "rpm-build was not retained in the package cache" >&2
+            exit 1
+        fi
+        printf "Cached RPM: %s\n" "$cached_rpm"
+    ' sh
+    run_test "fedora-parent-groups" "$config_file"
 }
 
 # Validate config
@@ -72,7 +95,7 @@ validate_config() {
     fi
 }
 
-echo "Parent tests use public open-source base images (Rocky, Alma)"
+echo "Parent tests use public open-source base images (Rocky, Alma, Fedora)"
 echo ""
 
 echo "Preparing image-thrillhouse container (if needed)..."
@@ -90,6 +113,11 @@ else
     echo "✓ Container already exists (set REBUILD_IMAGE=1 to force rebuild)"
 fi
 echo ""
+
+if [ "${1:-}" = "--dnf5-groups-only" ]; then
+    run_dnf5_group_tests
+    exit 0
+fi
 
 echo "════════════════════════════════════════════════════════════════"
 echo "Phase 1: Configuration Validation"
@@ -126,6 +154,8 @@ run_test "rocky-parent-files-mode" "dnf/rocky-parent-files-mode.yaml"
 
 # Test 7: Parent build with a squashfs publisher alongside local
 run_test "rocky-parent-squashfs" "dnf/rocky-parent-squashfs.yaml"
+
+run_dnf5_group_tests
 
 echo ""
 echo "════════════════════════════════════════════════════════════════"

@@ -42,6 +42,114 @@ For S3 publish targets, add credentials:
 | `-v ...:/config.yaml:Z` | Mounts the config (`:Z` for SELinux relabeling) |
 | `-v ...:/output:Z` | Mounts the output directory for SquashFS images |
 
+## Package cache in CI
+
+For parent builds using APT, DNF or Zypper, pass `--package-cache-dir` with the
+absolute path of an existing directory visible to the Thrillhouse process.
+For example, add `-v /srv/runner/packages:/package-cache` to the builder's
+container invocation and pass `--package-cache-dir /package-cache` to
+`image-thrillhouse build`. Create the host directory with permissions that
+match the builder's user mapping.
+
+Thrillhouse isolates cached packages automatically while preserving each
+package manager's normal repository verification and metadata refresh policies.
+The mounted data stays outside the image layer. Scratch builds and other
+backends do not use the cache.
+
+### Cache layout and isolation
+
+```text
+<package-cache-dir>/
+├── apt/sha256/<sha256>.deb           # content-addressed, verified against refreshed APT metadata
+├── dnf/<config-hash>/                # scoped to OS, arch, repo files, keys and releasever
+└── zypper/<config-hash>/             # scoped to OS, arch, repo files and no-gpg-checks
+```
+
+- **APT (content-addressed and hash-verified).** Before `apt-get install`,
+  Thrillhouse queries `apt-get --print-uris` with `Acquire::ForceHash=sha256`
+  against the build's refreshed repository lists. Only cached `.deb` files
+  whose byte size and SHA-256 match that metadata are copied into a private
+  ephemeral staging directory, and only that staging directory is bind-mounted
+  into the build container. Newly downloaded archives are verified and stored
+  back into `apt/sha256/` via temp-file rename. This closes APT's size-only
+  `Dir::Cache::archives` reuse check across repositories and mutable snapshots,
+  keeps the shared cache unmounted inside the build container, and requires no
+  cross-pod file lock. Builds with `allow-unauthenticated: "true"` skip the
+  cache.
+- **DNF and Zypper (automatic repository namespaces).** Right before a cached
+  transaction, Thrillhouse hashes the container's `/etc/os-release`, target
+  architecture, trust/release options (`releasever` for DNF, `no-gpg-checks`
+  for Zypper) and repository/keyring configuration into a `<config-hash>`
+  subdirectory. Installed-package databases are excluded so sibling and child
+  layers with the same repositories reuse the same namespace. A warm DNF cache
+  can still refresh repository metadata: Thrillhouse rewrites configured
+  `.repo` files before the install, and DNF can expire metadata based on those
+  files' timestamps while keeping its normal freshness checks. Zypper uses
+  libzypp's `.keep_packages` marker (on older libzypp versions that predate
+  this feature, set `keeppackages=1` in the applicable repository
+  configuration).
+
+### Runner and Kubernetes behavior
+
+- **Persistent Docker or Podman runner.** Mount a single runner-managed host
+  directory or named volume per trust tier at `/package-cache`.
+- **Kubernetes job pods.** A per-pod volume serves multiple builds within one
+  job. Across pods, mount a retained PVC (one per trust tier, or isolated via
+  `volumeMounts[].subPath` within a single tenant) at `/package-cache`, or
+  restore and save a job-local directory with the CI cache (measuring transfer
+  and extraction time alongside the build).
+- **Trust boundaries.** Thrillhouse enforces cache *integrity* across
+  repositories and snapshots (verified SHA-256 digests for APT; repodata
+  checksums plus per-config namespaces for DNF and Zypper). *Confidentiality*
+  and tenant isolation — for example, separating private/licensed repositories
+  from untrusted PR builds — must be enforced by the runner or Kubernetes using
+  separate PVCs or separate runner pools.
+
+### Concurrent pods on a shared PVC (race condition example)
+
+Suppose 5 pods run simultaneously against the same RWX PVC mounted at
+`/package-cache`:
+
+| Pod | Target | Cache path used | Behavior under concurrency |
+| --- | --- | --- | --- |
+| Pod 1 | Ubuntu 22.04 `controller` (APT) | `apt/sha256/` | Lock-free hit/miss; atomic rename on save |
+| Pod 2 | Ubuntu 22.04 `compute` (APT + extra Slurm repo) | `apt/sha256/` | Lock-free hit on all shared Ubuntu packages; never blocks Pod 1 |
+| Pod 3 | Rocky 9 `amd64` `controller` (DNF, Rocky 9 repos) | `dnf/<hash-A>/` | Acquires `<hash-A>/.thrillhouse.lock`; uses cache |
+| Pod 4 | Rocky 9 `amd64` `compute` (DNF, **same** Rocky 9 repos) | `dnf/<hash-A>/` | Sees `<hash-A>/.thrillhouse.lock` busy; logs fallback and installs uncached |
+| Pod 5 | Fedora 44 `amd64` `tools` (DNF, Fedora 44 repos) | `dnf/<hash-B>/` | Separate namespace and lock; uses cache in parallel with Pod 3 |
+
+Because DNF and Zypper mutate metadata and solver state inside `cachedir`,
+only one build holds a given `<config-hash>` namespace lock at a time. When
+two pods race on the exact same DNF or Zypper repository configuration (Pod 3
+and Pod 4 above), the second pod treats the busy lock as a cache miss and
+completes an ordinary uncached install rather than blocking or corrupting the
+cache. Once Pod 3 releases the lock, subsequent Rocky 9 builds reuse
+`dnf/<hash-A>/`. Use a shared RWX volume for DNF/Zypper only when its
+filesystem reliably supports cross-node advisory locks (or give high-concurrency
+identical DNF/Zypper workers per-worker PVCs).
+
+### Fallbacks, errors and eviction
+
+- **Lock fallback vs. mount failure.** A busy or unavailable advisory lock
+  (for example `EWOULDBLOCK` or `ENOLCK`) logs a message and falls back to the
+  ordinary uncached install. A bind-mount failure *after* the lock is acquired
+  still fails the build — ensure the runner permits bind mounts for the cache
+  (and pod-local `/tmp` staging for APT).
+- **Eviction.** Thrillhouse touches file mtimes on APT cache hits and updates a
+  `.last-used` marker inside each DNF/Zypper namespace directory. Because APT's
+  `sha256/` entries are immutable and written atomically, a scheduled job (such
+  as a Kubernetes `CronJob`) can prune cold APT archives while builds are
+  running:
+
+```bash
+# Safe to run alongside active APT builds
+find /package-cache/apt/sha256 -type f -name '*.deb' -mtime +14 -delete
+
+# Prune abandoned DNF/Zypper snapshot namespaces outside active builds
+find /package-cache/dnf /package-cache/zypper -maxdepth 2 -name .last-used -mtime +14 \
+  -exec sh -c 'for m in "$@"; do rm -rf "$(dirname "$m")"; done' _ {} +
+```
+
 ## Storage and cleanup in CI
 
 A build writes more to container storage than the image it produces, and not

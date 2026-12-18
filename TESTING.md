@@ -96,6 +96,28 @@ Not unit-tested (covered by the integration scripts under `tests/` instead):
 
 - `internal/buildah` - real buildah/storage operations require Linux + a container runtime
 
+Run the Fedora DNF5 parent group smoke test on its own with Podman:
+
+```bash
+REBUILD_IMAGE=1 bash tests/dnf/test-dnf-parent.sh --dnf5-groups-only
+```
+
+The test builds from Fedora with and without the package cache. Both builds verify
+that a group RPM is newly installed. The cached build also checks that DNF retains
+the RPM in the cache directory. Logs are written to `test-output/dnf-parent/`.
+
+Run the APT same-version, same-size cache collision regression test on its own with Podman:
+
+```bash
+REBUILD_IMAGE=1 bash tests/apt/test-apt-parent.sh --cache-collision-only
+```
+
+The test builds two local APT repositories containing `thrillhouse-cache-test_1.0-1_all.deb`
+with identical byte size and different payloads, runs both builds against the same
+`--package-cache-dir`, and verifies that the second build installs its own repository's
+bytes rather than reusing the first repository's archive. Logs are written to
+`test-output/apt-parent/`.
+
 ## Best Practices
 
 **Do:**

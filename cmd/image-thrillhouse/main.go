@@ -43,18 +43,19 @@ import (
 
 // Global CLI flags that are shared across all subcommands
 var (
-	cfgPath        string   // Path to the YAML configuration file
-	logLevel       string   // Logging level: debug, info, warn, error
-	logFormat      string   // Logging format: json or text
-	containerDebug bool     // Enable debug logging from buildah/containers-storage internals
-	varFile        string   // Path to a variables file (yaml or json) used for templating
-	vars           []string // Variable overrides in key=value format
-	renderOutput   string   // Output path for the render command (default: stdout)
-	manifestPath   string   // Path to a manifest file describing a DAG of layers
-	layerName      string   // Layer name (within the manifest) to build
-	archName       string   // Target architecture for a multi-arch manifest build (defaults to host arch)
-	skipIfExists   bool     // Skip build when every configured publisher reports the image already exists
-	pruneParent    bool     // Remove the base image after the build when this run pulled it
+	cfgPath         string   // Path to the YAML configuration file
+	logLevel        string   // Logging level: debug, info, warn, error
+	logFormat       string   // Logging format: json or text
+	containerDebug  bool     // Enable debug logging from buildah/containers-storage internals
+	varFile         string   // Path to a variables file (yaml or json) used for templating
+	vars            []string // Variable overrides in key=value format
+	renderOutput    string   // Output path for the render command (default: stdout)
+	manifestPath    string   // Path to a manifest file describing a DAG of layers
+	layerName       string   // Layer name (within the manifest) to build
+	archName        string   // Target architecture for a multi-arch manifest build (defaults to host arch)
+	skipIfExists    bool     // Skip build when every configured publisher reports the image already exists
+	packageCacheDir string
+	pruneParent     bool // Remove the base image after the build when this run pulled it
 
 	// promote-specific flags
 	releaseTag   string   // Human-readable tag to publish under (e.g. release-0.0.1)
@@ -799,6 +800,7 @@ func init() {
 	buildCmd.Flags().StringVar(&varFile, "var-file", "", "path to variables file (yaml or json)")
 	buildCmd.Flags().StringArrayVar(&vars, "var", nil, "variable override in key=value format")
 	buildCmd.Flags().BoolVar(&skipIfExists, "skip-if-exists", false, "skip the build when all publishers report the image already exists")
+	buildCmd.Flags().StringVar(&packageCacheDir, "package-cache-dir", "", "absolute path to an existing build-host directory for cached packages")
 	buildCmd.Flags().BoolVar(&pruneParent, "prune-parent", false, "remove the base image from local storage after the build, if this run pulled it")
 
 	// Validate-specific flags. Mirrors the build/render shape so users can
@@ -947,6 +949,9 @@ func runBuild(cmd *cobra.Command, args []string) error {
 	bldr := builder.New(cfg, cfgPath, b, p)
 	bldr.SetSkipIfExists(skipIfExists)
 	bldr.SetPruneParent(pruneParent)
+	if err := bldr.SetPackageCacheDir(packageCacheDir); err != nil {
+		return err
+	}
 	return bldr.Build(ctx)
 }
 
@@ -1001,6 +1006,9 @@ func buildLayer(
 	bldr := builder.New(cfg, configPath, b, p)
 	bldr.SetSkipIfExists(skipIfExists)
 	bldr.SetPruneParent(pruneParent)
+	if err := bldr.SetPackageCacheDir(packageCacheDir); err != nil {
+		return err
+	}
 	return bldr.Build(ctx)
 }
 
