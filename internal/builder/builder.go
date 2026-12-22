@@ -34,12 +34,13 @@ import (
 // It manages the lifecycle of creating a container, running installations,
 // executing commands, and publishing the result.
 type Builder struct {
-	cfg          *config.Config
-	cfgPath      string // path to the config file; stored for reference but not used for path resolution (paths resolve relative to CWD)
-	backend      backend.Backend
-	newContainer func(context.Context, string, bool) (container.Container, error)
-	publishers   []publisher.Publisher
-	skipIfExists bool
+	cfg             *config.Config
+	cfgPath         string // path to the config file; stored for reference but not used for path resolution (paths resolve relative to CWD)
+	backend         backend.Backend
+	newContainer    func(context.Context, string, bool) (container.Container, error)
+	publishers      []publisher.Publisher
+	skipIfExists    bool
+	packageCacheDir string
 
 	pruneParent bool               // remove the base image afterwards if this run pulled it
 	pruneImage  func(string) error // seam for tests; defaults to buildah.PruneImage
@@ -61,6 +62,25 @@ func New(cfg *config.Config, cfgPath string, b backend.Backend, p []publisher.Pu
 		publishers: p,
 		pruneImage: ibuildah.PruneImage,
 	}
+}
+
+// SetPackageCacheDir configures a build-host directory for parent installs.
+func (b *Builder) SetPackageCacheDir(path string) error {
+	if path == "" || b.cfg.Meta.From == "scratch" || !b.backend.SupportsParentInstall() {
+		return nil
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("package cache path must be absolute: %q", path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("package cache: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("package cache is not a directory: %q", path)
+	}
+	b.packageCacheDir = filepath.Join(path, b.cfg.Layer.Manager.Name)
+	return nil
 }
 
 // SetPruneParent toggles removal of the base image once the build is done.
@@ -564,7 +584,7 @@ func (b *Builder) runInstallCommands(
 		// Capture output so the backend can decide whether to tolerate a
 		// non-zero exit (e.g. zypper post-install scriptlet noise).
 		out := container.NewCapturingWriter(b.backend.OutputWriter())
-		err := c.Run(ctx, cmd, mode, out)
+		err := b.runPackageCommand(ctx, c, cmd, mode, out, log)
 		if err == nil {
 			continue
 		}

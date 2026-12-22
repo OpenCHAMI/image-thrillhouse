@@ -23,10 +23,17 @@ FAILED_TESTS=0
 run_test() {
     local test_name="$1"
     local config_file="$2"
+    shift 2
+
+    if [ "$#" -eq 0 ]; then
+        set -- image-thrillhouse build --config "/tests/$config_file" --log-level info
+    fi
 
     TOTAL_TESTS=$((TOTAL_TESTS + 1))
     echo "[$TOTAL_TESTS] Testing: $test_name"
-    echo "  Config: $config_file"
+    if [ -n "$config_file" ]; then
+        echo "  Config: $config_file"
+    fi
 
     if podman run --rm \
         --device /dev/fuse \
@@ -39,7 +46,7 @@ run_test() {
         -v "${OUTPUT_DIR}:/output:Z" \
         -e BUILDAH_ISOLATION=chroot \
         image-thrillhouse:test \
-        image-thrillhouse build --config "/tests/$config_file" --log-level info > "${OUTPUT_DIR}/${test_name}.log" 2>&1; then
+        "$@" > "${OUTPUT_DIR}/${test_name}.log" 2>&1; then
         echo "  ✓ PASSED"
         PASSED_TESTS=$((PASSED_TESTS + 1))
         return 0
@@ -48,6 +55,130 @@ run_test() {
         FAILED_TESTS=$((FAILED_TESTS + 1))
         return 1
     fi
+}
+
+# Regression test: two APT repositories serving packages with identical name,
+# version, architecture and byte size but different contents must not poison
+# each other when sharing --package-cache-dir.
+run_apt_cache_collision_test() {
+    # shellcheck disable=SC2016  # Expand variables inside the builder's shell.
+    run_test "apt-cache-same-size-collision" "" sh -ec '
+        work=$(mktemp -d)
+        cache_dir="$work/cache"
+        mkdir -p "$cache_dir"
+
+        make_repo() {
+            repo_dir="$1"
+            marker="$2"
+            pkg_root="$work/pkg-$marker"
+            mkdir -p "$repo_dir" "$pkg_root/DEBIAN" "$pkg_root/etc"
+            cat > "$pkg_root/DEBIAN/control" <<EOF
+Package: thrillhouse-cache-test
+Version: 1.0-1
+Architecture: all
+Maintainer: OpenCHAMI <dev@openchami.org>
+Description: Same-size APT cache collision regression fixture
+EOF
+            printf "%s\n" "$marker" > "$pkg_root/etc/thrillhouse-repo-marker"
+            deb="$repo_dir/thrillhouse-cache-test_1.0-1_all.deb"
+            dpkg-deb -Znone --build "$pkg_root" "$deb" >/dev/null
+            size=$(stat -c%s "$deb")
+            md5=$(md5sum "$deb" | awk "{print \$1}")
+            sha256=$(sha256sum "$deb" | awk "{print \$1}")
+            cat > "$repo_dir/Packages" <<EOF
+Package: thrillhouse-cache-test
+Version: 1.0-1
+Architecture: all
+Maintainer: OpenCHAMI <dev@openchami.org>
+Filename: ./thrillhouse-cache-test_1.0-1_all.deb
+Size: $size
+MD5sum: $md5
+SHA256: $sha256
+Description: Same-size APT cache collision regression fixture
+
+EOF
+            pkg_size=$(stat -c%s "$repo_dir/Packages")
+            pkg_md5=$(md5sum "$repo_dir/Packages" | awk "{print \$1}")
+            pkg_sha256=$(sha256sum "$repo_dir/Packages" | awk "{print \$1}")
+            cat > "$repo_dir/Release" <<EOF
+Origin: local
+Suite: local
+MD5Sum:
+ $pkg_md5 $pkg_size Packages
+SHA256:
+ $pkg_sha256 $pkg_size Packages
+EOF
+        }
+
+        make_repo "$work/repo-a" "repo-a-payload"
+        make_repo "$work/repo-b" "repo-b-payload"
+
+        size_a=$(stat -c%s "$work/repo-a/thrillhouse-cache-test_1.0-1_all.deb")
+        size_b=$(stat -c%s "$work/repo-b/thrillhouse-cache-test_1.0-1_all.deb")
+        sha_a=$(sha256sum "$work/repo-a/thrillhouse-cache-test_1.0-1_all.deb" | awk "{print \$1}")
+        sha_b=$(sha256sum "$work/repo-b/thrillhouse-cache-test_1.0-1_all.deb" | awk "{print \$1}")
+        if [ "$size_a" -ne "$size_b" ]; then
+            echo "expected identical .deb sizes, got $size_a vs $size_b" >&2
+            exit 1
+        fi
+        if [ "$sha_a" = "$sha_b" ]; then
+            echo "expected distinct .deb digests" >&2
+            exit 1
+        fi
+
+        write_cfg() {
+            cfg_path="$1"
+            tag="$2"
+            repo_src="$3"
+            expected="$4"
+            cat > "$cfg_path" <<EOF
+meta:
+  name: apt-cache-collision
+  tags:
+    - "$tag"
+  from: docker://debian:bookworm-slim
+
+layer:
+  manager:
+    name: apt
+  directories:
+    - src: "$repo_src"
+      path: /tmp/local-repo
+  files:
+    - path: /etc/apt/sources.list.d/debian.sources
+      content: |
+        # disabled for local collision test
+  repos:
+    - path: /etc/apt/sources.list.d/local-collision.list
+      content: |
+        deb [trusted=yes] copy:/tmp/local-repo ./
+  actions:
+    install:
+      packages:
+        - thrillhouse-cache-test
+    commands:
+      - run: |
+          actual=\$(cat /etc/thrillhouse-repo-marker)
+          if [ "\$actual" != "$expected" ]; then
+            echo "expected marker $expected, got \$actual" >&2
+            exit 1
+          fi
+
+publish:
+  - type: local
+EOF
+        }
+
+        write_cfg "$work/build-a.yaml" "repo-a" "$work/repo-a" "repo-a-payload"
+        write_cfg "$work/build-b.yaml" "repo-b" "$work/repo-b" "repo-b-payload"
+
+        image-thrillhouse build --package-cache-dir "$cache_dir" --config "$work/build-a.yaml" --log-level info
+        test -f "$cache_dir/apt/sha256/$sha_a.deb"
+
+        image-thrillhouse build --package-cache-dir "$cache_dir" --config "$work/build-b.yaml" --log-level info
+        test -f "$cache_dir/apt/sha256/$sha_b.deb"
+        test -f "$cache_dir/apt/sha256/$sha_a.deb"
+    ' sh
 }
 
 # Validate config
@@ -91,6 +222,11 @@ else
 fi
 echo ""
 
+if [ "${1:-}" = "--cache-collision-only" ]; then
+    run_apt_cache_collision_test
+    exit 0
+fi
+
 echo "════════════════════════════════════════════════════════════════"
 echo "Phase 1: Configuration Validation"
 echo "════════════════════════════════════════════════════════════════"
@@ -116,6 +252,9 @@ run_test "ubuntu-parent-files" "apt/debian-parent-files.yaml"
 
 # Test 4: Parent build with commands only
 run_test "debian-parent-commands" "apt/debian-parent-commands.yaml"
+
+# Test 5: APT cache same-version, same-size collision regression
+run_apt_cache_collision_test
 
 echo ""
 echo "════════════════════════════════════════════════════════════════"
