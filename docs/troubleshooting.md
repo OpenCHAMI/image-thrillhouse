@@ -97,6 +97,15 @@ single mapping`, the wider range didn't fit in the outer namespace: enlarge the
 host `/etc/subuid`/`/etc/subgid` and run `podman system migrate` (podman caches
 the old size). Same section covers this.
 
+## S3 multipart upload fails with "500 InternalError"
+
+```
+upload rootfs: upload: upload multipart failed, ... operation error S3: UploadPart,
+exceeded maximum number of attempts, 3, https response error StatusCode: 500 ... api error InternalError
+```
+
+Over HTTPS the AWS SDK sends a trailing CRC32 checksum with each multipart part. Some S3-compatible stores, for example Dell PowerScale (OneFS), do not support it and answer `500 InternalError`. Set `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` in the environment of the build (for the container: `-e AWS_REQUEST_CHECKSUM_CALCULATION=when_required`). The default is unchanged (`when_supported`), so AWS S3 and MinIO need no change.
+
 ## SquashFS creation fails
 
 Install `squashfs-tools`:
