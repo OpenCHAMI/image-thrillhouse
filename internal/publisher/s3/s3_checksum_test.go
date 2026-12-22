@@ -92,27 +92,34 @@ func hasTrailingChecksum(h http.Header) bool {
 		strings.Contains(strings.ToLower(h.Get("Content-Encoding")), "aws-chunked")
 }
 
-// With nothing configured the uploader must keep its existing behaviour:
-// CRC32 is requested for the multipart upload and every part carries it as a
-// trailing checksum over HTTPS.
+// With nothing configured, or with the default set explicitly, the uploader
+// must keep its existing behaviour: CRC32 is requested for the multipart upload
+// and every part carries it as a trailing checksum over HTTPS.
 func TestUploader_DefaultChecksumBehaviourUnchanged(t *testing.T) {
-	t.Setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "")
+	for _, tc := range []struct{ name, value string }{
+		{"unset", ""},
+		{"explicit when_supported", "when_supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AWS_REQUEST_CHECKSUM_CALCULATION", tc.value)
 
-	rec := uploadMultipart(t)
+			rec := uploadMultipart(t)
 
-	if got := rec.create.Get("X-Amz-Checksum-Algorithm"); got != "CRC32" {
-		t.Errorf("CreateMultipartUpload checksum algorithm = %q, want CRC32", got)
-	}
-	if len(rec.parts) < 2 {
-		t.Fatalf("got %d parts, want a multipart upload", len(rec.parts))
-	}
-	for i, h := range rec.parts {
-		if !hasTrailingChecksum(h) {
-			t.Errorf("part %d: default behaviour changed, expected a trailing checksum", i+1)
-		}
-	}
-	if !rec.complete {
-		t.Error("CompleteMultipartUpload was not called")
+			if got := rec.create.Get("X-Amz-Checksum-Algorithm"); got != "CRC32" {
+				t.Errorf("CreateMultipartUpload checksum algorithm = %q, want CRC32", got)
+			}
+			if len(rec.parts) < 2 {
+				t.Fatalf("got %d parts, want a multipart upload", len(rec.parts))
+			}
+			for i, h := range rec.parts {
+				if !hasTrailingChecksum(h) {
+					t.Errorf("part %d: default behaviour changed, expected a trailing checksum", i+1)
+				}
+			}
+			if !rec.complete {
+				t.Error("CompleteMultipartUpload was not called")
+			}
+		})
 	}
 }
 
