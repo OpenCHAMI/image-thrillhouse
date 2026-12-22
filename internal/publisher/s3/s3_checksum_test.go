@@ -51,12 +51,46 @@ func (m *multipartRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 	}
 }
 
+// unsetenv removes key for the duration of the test (t.Setenv restores it).
+func unsetenv(t *testing.T, key string) {
+	t.Helper()
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unset %s: %v", key, err)
+	}
+}
+
+// isolateAWSConfig keeps the developer's AWS profile and credential files out
+// of the test: config.LoadDefaultConfig would otherwise read
+// request_checksum_calculation from ~/.aws/config or $AWS_PROFILE and change the
+// outcome. sharedConfig is the content of the only shared config file the SDK
+// can see ("" for an empty one).
+func isolateAWSConfig(t *testing.T, sharedConfig string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config")
+	creds := filepath.Join(dir, "credentials")
+	if err := os.WriteFile(cfg, []byte(sharedConfig), 0o600); err != nil {
+		t.Fatalf("write AWS config: %v", err)
+	}
+	if err := os.WriteFile(creds, nil, 0o600); err != nil {
+		t.Fatalf("write AWS credentials: %v", err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", cfg)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", creds)
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	unsetenv(t, "AWS_PROFILE")
+	unsetenv(t, "AWS_DEFAULT_PROFILE")
+}
+
 // uploadMultipart uploads a file larger than one part through the real
 // uploadFile path against a TLS recorder, and returns what was recorded.
 // The SDK only uses trailing checksums over HTTPS, so TLS is required to
 // exercise the behaviour this guards.
-func uploadMultipart(t *testing.T) *multipartRecorder {
+func uploadMultipart(t *testing.T, sharedConfig string) *multipartRecorder {
 	t.Helper()
+
+	isolateAWSConfig(t, sharedConfig)
 
 	rec := &multipartRecorder{}
 	srv := httptest.NewTLSServer(rec)
@@ -101,9 +135,13 @@ func TestUploader_DefaultChecksumBehaviourUnchanged(t *testing.T) {
 		{"explicit when_supported", "when_supported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("AWS_REQUEST_CHECKSUM_CALCULATION", tc.value)
+			if tc.value == "" {
+				unsetenv(t, "AWS_REQUEST_CHECKSUM_CALCULATION")
+			} else {
+				t.Setenv("AWS_REQUEST_CHECKSUM_CALCULATION", tc.value)
+			}
 
-			rec := uploadMultipart(t)
+			rec := uploadMultipart(t, "")
 
 			if got := rec.create.Get("X-Amz-Checksum-Algorithm"); got != "CRC32" {
 				t.Errorf("CreateMultipartUpload checksum algorithm = %q, want CRC32", got)
@@ -123,30 +161,42 @@ func TestUploader_DefaultChecksumBehaviourUnchanged(t *testing.T) {
 	}
 }
 
-// AWS_REQUEST_CHECKSUM_CALCULATION=when_required must reach the uploader: no
-// checksum algorithm is requested and no part uses a trailing checksum, which
-// is what S3-compatible stores such as PowerScale OneFS can accept over HTTPS.
+// when_required, set through the environment variable or the shared AWS config
+// (request_checksum_calculation), must reach the uploader: no checksum
+// algorithm is requested and no part uses a trailing checksum, which is what
+// S3-compatible stores such as PowerScale OneFS can accept over HTTPS.
 func TestUploader_HonorsWhenRequiredChecksumSetting(t *testing.T) {
-	t.Setenv("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+	for _, tc := range []struct{ name, env, sharedConfig string }{
+		{"environment variable", "when_required", ""},
+		{"shared config", "", "[default]\nrequest_checksum_calculation = when_required\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env == "" {
+				unsetenv(t, "AWS_REQUEST_CHECKSUM_CALCULATION")
+			} else {
+				t.Setenv("AWS_REQUEST_CHECKSUM_CALCULATION", tc.env)
+			}
 
-	rec := uploadMultipart(t)
+			rec := uploadMultipart(t, tc.sharedConfig)
 
-	if got := rec.create.Get("X-Amz-Checksum-Algorithm"); got != "" {
-		t.Errorf("CreateMultipartUpload checksum algorithm = %q, want none", got)
-	}
-	if len(rec.parts) < 2 {
-		t.Fatalf("got %d parts, want a multipart upload", len(rec.parts))
-	}
-	for i, h := range rec.parts {
-		if hasTrailingChecksum(h) {
-			t.Errorf("part %d: unexpected trailing checksum (x-amz-trailer=%q, content-encoding=%q)",
-				i+1, h.Get("X-Amz-Trailer"), h.Get("Content-Encoding"))
-		}
-		if v := h.Get("X-Amz-Sdk-Checksum-Algorithm"); v != "" {
-			t.Errorf("part %d: unexpected checksum algorithm %q", i+1, v)
-		}
-	}
-	if !rec.complete {
-		t.Error("CompleteMultipartUpload was not called")
+			if got := rec.create.Get("X-Amz-Checksum-Algorithm"); got != "" {
+				t.Errorf("CreateMultipartUpload checksum algorithm = %q, want none", got)
+			}
+			if len(rec.parts) < 2 {
+				t.Fatalf("got %d parts, want a multipart upload", len(rec.parts))
+			}
+			for i, h := range rec.parts {
+				if hasTrailingChecksum(h) {
+					t.Errorf("part %d: unexpected trailing checksum (x-amz-trailer=%q, content-encoding=%q)",
+						i+1, h.Get("X-Amz-Trailer"), h.Get("Content-Encoding"))
+				}
+				if v := h.Get("X-Amz-Sdk-Checksum-Algorithm"); v != "" {
+					t.Errorf("part %d: unexpected checksum algorithm %q", i+1, v)
+				}
+			}
+			if !rec.complete {
+				t.Error("CompleteMultipartUpload was not called")
+			}
+		})
 	}
 }
