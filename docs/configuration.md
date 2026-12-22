@@ -335,6 +335,10 @@ publish:
   - type: registry             # Push to container registry
     url: registry.example.com/myorg
     tls-verify: false          # Optional: disable TLS verification
+    compression:               # Optional: layer compression preferences, tried in order
+      - format: zstd           # zstd or gzip
+        level: 1               # Optional: 1-22 for zstd, 1-9 for gzip
+      - format: gzip           # used if the registry rejects zstd
 
   - type: s3                   # Upload boot artifacts to S3-compatible storage
     url: https://s3.example.com
@@ -446,6 +450,49 @@ true` to limit its impact to the promotion step.
 
 Defaults to `false`, so existing configs keep using the generic names where the
 tag's directory already identifies the image.
+
+### `compression` (registry only)
+
+`compression` sets how the registry publisher compresses newly built layers. It
+is an ordered list of preferences, each a `format` (`zstd` or `gzip`, the layer
+compressions the OCI image spec defines) and an optional `level`:
+
+```yaml
+publish:
+  - type: registry
+    url: registry.example/openchami
+    compression:
+      - format: zstd
+        level: 1
+      - format: gzip
+```
+
+The first entry is tried first. The next one is used only when the registry
+rejects the pushed manifest, which is how a registry without support for a
+format responds. Authentication, network, and other failures are reported
+immediately rather than retried. Each attempt is a full commit, so a fallback
+costs one extra layer diff and compression pass, and a warning is logged.
+
+| Format | Levels | Default | Notes |
+|---|---|---|---|
+| `zstd` | 1-22 | 3 | Multithreaded. Levels below 3 all use the encoder's fastest setting. Decompresses several times faster than gzip, which speeds up pulls. |
+| `gzip` | 1-9 | 6 | Multithreaded compression; decompression is single-threaded. |
+
+Only layers the push has to compress use the selected format. Parent layers the
+registry already holds are reused as-is, so a zstd child of a gzip parent
+uploads only its own layer, and an image can mix gzip and zstd layers. The one
+exception is a fallback attempt, which forces its format on every layer so it
+can't reuse a blob in the format that was just rejected. Parent layers already
+in that format are still reused.
+
+Without `compression`, the publisher keeps the containers/image default (gzip).
+
+Check that everything that pulls the images can read zstd before enabling it:
+the fallback only covers the registry. Podman, Buildah and Skopeo, Docker 23 and
+later, and containerd 1.5 and later all support zstd layers.
+
+`compression` is part of the rendered config, so adding or changing it changes
+the layer's tag and, in a manifest, the tags of every layer that depends on it.
 
 ## Manifests
 
