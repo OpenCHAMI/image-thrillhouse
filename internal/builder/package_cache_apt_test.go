@@ -61,6 +61,11 @@ func TestParseAPTPrintURIs(t *testing.T) {
 func TestAPTStageAndCommitSameSizeDifferentContent(t *testing.T) {
 	cacheRoot := t.TempDir()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var probeLogs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&probeLogs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+	const privateQuery = "token=private"
 
 	payloadA := []byte("same-size-payload-from-repo-AAAA")
 	payloadB := []byte("same-size-payload-from-repo-BBBB")
@@ -85,7 +90,8 @@ func TestAPTStageAndCommitSameSizeDifferentContent(t *testing.T) {
 		fc := &fakeContainer{}
 		fc.RunFn = func(ctx context.Context, cmd []string, mode container.RunMode, out container.OutputWriter, opts ...container.RunOption) error {
 			if slices.Contains(cmd, "--print-uris") {
-				_, _ = fmt.Fprintf(out, "'%s/%s' %s %d SHA256:%s\n", repoURI, archiveName, archiveName, len(payload), digest)
+				_, _ = fmt.Fprintf(out, "'%s/%s?%s' %s %d SHA256:%s\n", repoURI, archiveName, privateQuery, archiveName, len(payload), digest)
+				out.Flush(nil)
 				return nil
 			}
 			var runOpts container.RunOptions
@@ -115,6 +121,9 @@ func TestAPTStageAndCommitSameSizeDifferentContent(t *testing.T) {
 		err := b.runPackageCommand(context.Background(), fc, []string{"apt-get", "install", "-y", "-q", "demo"}, container.RunModeContainer, &container.NopWriter{}, log)
 		if err != nil {
 			t.Fatalf("runPackageCommand: %v", err)
+		}
+		if strings.Contains(probeLogs.String(), privateQuery) {
+			t.Fatal("successful APT probe logged a private repository URL")
 		}
 		return wasCached, mountedSource
 	}
@@ -244,7 +253,12 @@ func TestAPTSkipsCacheWhenAllowUnauthenticated(t *testing.T) {
 
 func TestAPTFallsBackWhenPrintURIsFails(t *testing.T) {
 	cacheRoot := t.TempDir()
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var probeLogs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&probeLogs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	previousLogger := slog.Default()
+	slog.SetDefault(log)
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+	const privateURL = "https://repo.example/pool/pkg.deb?token=private"
 
 	cfg := &config.Config{
 		Meta:  config.Meta{Name: "test", From: "debian:bookworm"},
@@ -258,7 +272,10 @@ func TestAPTFallsBackWhenPrintURIsFails(t *testing.T) {
 	fc := &fakeContainer{}
 	fc.RunFn = func(ctx context.Context, cmd []string, mode container.RunMode, out container.OutputWriter, opts ...container.RunOption) error {
 		if slices.Contains(cmd, "--print-uris") {
-			return errors.New("print-uris failed")
+			err := fmt.Errorf("print-uris failed: %s", privateURL)
+			_, _ = fmt.Fprintln(out, err)
+			out.Flush(err)
+			return err
 		}
 		var runOpts container.RunOptions
 		for _, opt := range opts {
@@ -276,5 +293,11 @@ func TestAPTFallsBackWhenPrintURIsFails(t *testing.T) {
 	}
 	if len(fc.RunCalls) != 2 || !slices.Equal(fc.RunCalls[1], orig) {
 		t.Fatalf("expected fallback to original cmd %q, got %q", orig, fc.RunCalls)
+	}
+	if strings.Contains(probeLogs.String(), privateURL) {
+		t.Fatal("failed APT probe logged a private repository URL")
+	}
+	if !strings.Contains(probeLogs.String(), "continuing without the package cache") {
+		t.Fatal("expected an APT cache fallback warning")
 	}
 }

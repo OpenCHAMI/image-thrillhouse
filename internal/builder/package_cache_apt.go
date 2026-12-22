@@ -49,9 +49,10 @@ func (b *Builder) runAPTCachedCommand(
 		return c.Run(ctx, cmd, mode, out)
 	}
 
-	printOut := container.NewCapturingWriter(container.NewBufLogWriter("builder", "apt-print-uris"))
+	// Repository URLs can contain credentials or signed query parameters.
+	printOut := container.NewCapturingWriter(&container.NopWriter{})
 	if err := c.Run(ctx, aptPrintURIsCommand(cmd), mode, printOut); err != nil {
-		log.Warn("cannot resolve APT archive hashes; continuing without the package cache", "error", err)
+		log.Warn("cannot resolve APT archive hashes; continuing without the package cache")
 		return c.Run(ctx, cmd, mode, out)
 	}
 
