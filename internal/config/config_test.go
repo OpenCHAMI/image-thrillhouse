@@ -135,6 +135,12 @@ func TestValidatePublish(t *testing.T) {
 		{"registry without url", Publish{Type: "registry"}, "requires url"},
 		{"s3 without url", Publish{Type: "s3", Bucket: "b"}, "requires url"},
 		{"s3 without bucket", Publish{Type: "s3", URL: "https://s3.example"}, "requires bucket"},
+		{"s3 staged", Publish{Type: "s3", URL: "https://s3.example", Bucket: "b", Prefix: "rel/", PromoteOnly: true, StagePrefix: "stage/"}, ""},
+		{"s3 with credential env", Publish{Type: "s3", URL: "https://s3.example", Bucket: "b", AccessEnv: "A", SecretEnv: "S"}, ""},
+		{"credential env on registry", Publish{Type: "registry", URL: "reg.io/repo", AccessEnv: "A"}, "only supported on s3"},
+		{"stage-prefix on registry", Publish{Type: "registry", URL: "reg.io/repo", StagePrefix: "stage/"}, "only supported on s3"},
+		{"stage-prefix without promote-only", Publish{Type: "s3", URL: "https://s3.example", Bucket: "b", StagePrefix: "stage/"}, "requires promote-only"},
+		{"stage-prefix equal to prefix", Publish{Type: "s3", URL: "https://s3.example", Bucket: "b", Prefix: "rel/", PromoteOnly: true, StagePrefix: "rel/"}, "must differ from prefix"},
 	}
 
 	for _, tt := range tests {
