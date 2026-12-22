@@ -347,6 +347,8 @@ publish:
 
 S3 publishing reads credentials from the `S3_ACCESS` and `S3_SECRET` environment variables.
 
+Request checksums follow the standard AWS SDK setting `AWS_REQUEST_CHECKSUM_CALCULATION` (`when_supported`, the default, or `when_required`). Some S3-compatible stores, for example Dell PowerScale (OneFS), reject the trailing checksum the SDK sends for multipart uploads over HTTPS with `500 InternalError`. Set `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` for those stores. See [Troubleshooting](troubleshooting.md#s3-multipart-upload-fails-with-500-internalerror).
+
 ### `promote-only`
 
 `promote-only: true` marks a block as a destination *descriptor* rather than a build-time action: `build` skips it entirely, but [`promote`](promote.md) uses it as a target.

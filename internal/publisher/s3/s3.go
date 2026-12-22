@@ -177,7 +177,7 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 		return fmt.Errorf("create S3 client: %w", err)
 	}
 
-	uploader := manager.NewUploader(client)
+	uploader := newUploader(client)
 
 	rootfsKey, vmlinuzKey, initramfsKey := s.objectKeys(tag, kernelVersion)
 
@@ -508,6 +508,27 @@ func (s *S3Publisher) createS3Client(ctx context.Context) (*s3.Client, error) {
 	})
 
 	return client, nil
+}
+
+// newUploader returns a multipart uploader for client.
+//
+// manager.Uploader keeps its own request-checksum policy (default
+// "when_supported") and does not read the client's. As a result the standard
+// AWS_REQUEST_CHECKSUM_CALCULATION environment variable (or the shared-config
+// equivalent) reaches the S3 client but not the uploader: for multipart uploads
+// the uploader still selects CRC32 for every part, which the SDK sends as a
+// trailing checksum (aws-chunked) over HTTPS. Some S3-compatible stores, for
+// example Dell PowerScale (OneFS), reject such parts with a 500 InternalError.
+//
+// Mirror the client's resolved setting so the uploader and the client agree.
+// With nothing configured the client reports "when_supported" and the uploader
+// behaves exactly as before.
+func newUploader(client *s3.Client) *manager.Uploader {
+	return manager.NewUploader(client, func(u *manager.Uploader) {
+		if mode := client.Options().RequestChecksumCalculation; mode != aws.RequestChecksumCalculationUnset {
+			u.RequestChecksumCalculation = mode
+		}
+	})
 }
 
 // uploadFile uploads a file to S3
