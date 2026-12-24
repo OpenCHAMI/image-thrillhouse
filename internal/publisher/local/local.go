@@ -52,7 +52,7 @@ func (l *LocalPublisher) Publish(ctx context.Context, c container.Container, nam
 // Exists reports whether every (name, tag) pair is already present in local
 // container storage as "localhost/<name>:<tag>". Returns false as soon as any
 // tag is missing.
-func (l *LocalPublisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (l *LocalPublisher) Exists(ctx context.Context, name string, tags []string, _ string) (bool, error) {
 	for _, t := range tags {
 		ref := fmt.Sprintf("localhost/%s:%s", name, t)
 		ok, err := buildah.ImageExists(ref)

@@ -198,6 +198,7 @@ Fields:
 - `contents_only` (optional, default `true`): true copies `src/.` into `path` (matches `cp -a src/. dest/`); false copies `src` itself as a subdirectory under `path` (matches Dockerfile `COPY src dest/` semantics)
 - `excludes` (optional): list of `.containerignore`-style patterns. Evaluated by the same matcher buildah uses internally, so the cache hash and the actual copy see the same file set. Common patterns: `"*.tmp"`, `cache`, `build/`
 **Caching:** the layer tag hash includes the contents and structure of `src` (filtered by `excludes`), plus host modes when `mode` is unset and host ownership when `preserve_ownership` is true and `owner` is empty. Editing a file under `src` invalidates the cache and triggers a rebuild; editing an excluded file does not. Mtimes are deliberately ignored so a fresh `git clone` doesn't invalidate every cache.
+- `exclude_from_tag` (optional, default `false`): Exclude the directory from the tag hash calculation while still copying the directory to the image.
 
 **`.git` is always excluded**, from both the copy and the tag, as if `"**/.git"` were the first entry in `excludes`. Git bookkeeping is per-checkout state rather than source: the index and reflogs are rewritten by every clone, fetch, and checkout, so hashing them would hand you a new tag and a rebuild with no source change behind it. Everything alongside it — `.gitignore`, `.gitkeep`, `.gitmodules`, `.gitattributes` — is content and is copied and hashed normally.
 
@@ -214,6 +215,8 @@ There is no opt-out, on the same terms as ansible's roles and inventory trees (s
 ```yaml
   actions:
     install:
+      pre_install:                # Commands to run before packages are installed
+        - run: 'subscription-manager refresh'
       packages:                   # Individual packages
         - vim
         - wget
@@ -228,18 +231,18 @@ There is no opt-out, on the same terms as ansible's roles and inventory trees (s
         - man-pages
         - linux-firmware
     commands:
-      - run: systemctl enable myservice    # Single command
+      - run: systemctl enable myservice    # Single command, runs inside 'bash -c'
       - script: |                          # Multi-line script
           #!/bin/bash
           echo "Setting up..."
           dnf clean all
       - run: '/usr/local/bin/mycmd.sh'     # Command with mount
         mounts:
-          source: /var/lib/sss
-          destination: /var/lib/sss
-          readonly: false
-          options:
-            - z
+          - source: /var/lib/sss
+            destination: /var/lib/sss
+            readonly: false
+            options:
+              - z
 ```
 
 #### Package removal
@@ -328,6 +331,8 @@ publish:
                                # <meta.name>-<meta.tags[0]>.squashfs
                                # <meta.name>-<meta.tags[0]>.vmlinuz
                                # <meta.name>-<meta.tags[0]>.initramfs.img
+                               # (multi-arch: <meta.name>-<meta.tags[0]>-<arch>.*)
+    promote-only: true         # Optional: destination only; build never writes here
 
   - type: registry             # Push to container registry
     url: registry.example.com/myorg
@@ -338,13 +343,19 @@ publish:
     bucket: boot-images
     prefix: compute/
     promote-only: true         # Optional: destination only; build never writes here
+    promote-squashfs: false    # Optional: skip SquashFS during `promote --to s3` (default: true)
+    include-kernel-version: false  # Optional: include kernel version in boot artifact names (default: false)
 ```
 
-The SquashFS publisher writes the image's kernel and initramfs next to the `.squashfs`, the same three artifacts the S3 publisher uploads. It exports existing boot files; it does not generate them. For a bootable image, the build must provide `/boot/vmlinuz-<version>` and a matching initramfs: `initramfs-<version>.img` (RHEL/Rocky/Fedora), `initrd-<version>` (Debian), or `initrd.img-<version>` (Ubuntu).
+The SquashFS publisher writes the image's kernel and initramfs next to the `.squashfs`, the same three artifacts the S3 publisher uploads. It exports existing boot files; it does not generate them. For a bootable image, the build must provide a kernel in `/boot` (`vmlinuz-<version>`, `Image-<version>` or `vmlinux-<version>`) and a matching initramfs: `initramfs-<version>.img` (RHEL/Rocky/Fedora), `initrd-<version>` (Debian/SUSE), or `initrd.img-<version>` (Ubuntu).
 
-If the image has no kernel installed (missing or empty `/lib/modules`), only the `.squashfs` is written and a warning is logged. If `/lib/modules` contains a kernel version but either boot file is missing, publishing fails with its expected path. Ensure the image's package installation and any kernel post-install hooks complete successfully before publishing.
+Both publishers choose the kernel the same way. Only kernels with a matching initramfs count, and rescue and kdump images are ignored. The kernel that the `/vmlinuz` or `/boot/vmlinuz` symlink points at wins; otherwise the highest version does. Module directories left in `/lib/modules` by a removed kernel don't affect the choice.
+
+If the image has no kernel installed (missing or empty `/lib/modules`, and no kernel with a matching initramfs in `/boot`), the SquashFS publisher writes only the `.squashfs` and logs a warning. If `/lib/modules` lists a kernel but `/boot` has no kernel with a matching initramfs, publishing fails before the `.squashfs` is written. Ensure the image's package installation and any kernel post-install hooks complete successfully before publishing.
 
 S3 publishing reads credentials from the `S3_ACCESS` and `S3_SECRET` environment variables.
+
+Request checksums follow the standard AWS SDK setting `AWS_REQUEST_CHECKSUM_CALCULATION` (`when_supported`, the default, or `when_required`). Some S3-compatible stores, for example Dell PowerScale (OneFS), reject the trailing checksum the SDK sends for multipart uploads over HTTPS with `500 InternalError`. Set `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` for those stores. See [Troubleshooting](troubleshooting.md#s3-multipart-upload-fails-with-500-internalerror).
 
 ### `promote-only`
 
@@ -361,6 +372,9 @@ publish:
     bucket: boot-images
     prefix: compute/
     promote-only: true
+  - type: squashfs             # only `promote --to squashfs` writes here
+    path: /output/images
+    promote-only: true
 ```
 
 Defaults to `false`, so existing configs keep publishing at build time. If filtering leaves a layer with no build-time targets, it falls back to `local` (same as declaring none) so child layers still have a parent image to build on.
@@ -369,23 +383,77 @@ The S3 publisher extracts the rootfs (SquashFS), kernel, and initramfs and uploa
 
 ```
 <prefix><tag>/<arch>/rootfs.squashfs
-<prefix><tag>/<arch>/vmlinuz-<kernel-version>
-<prefix><tag>/<arch>/initramfs-<kernel-version>.img
+<prefix><tag>/<arch>/vmlinuz
+<prefix><tag>/<arch>/initramfs.img
 ```
 
 `<tag>` is `meta.tags[0]` (the content tag in a manifest build). The `<arch>` segment is present for multi-arch manifest builds and omitted otherwise. The same layout is produced whether an image reaches S3 via a build-time `s3` publish block or via [`promote --to s3`](promote.md).
 
-The kernel and initramfs objects keep the exact filename they carry in the image's `/boot`, so the kernel version is visible in the object key and each distro's own convention is preserved verbatim:
+All three objects have fixed, generic names. The publisher picks the image's kernel from `/boot` (`vmlinuz-<kver>`, `Image-<kver>` on SUSE aarch64, or an uncompressed `vmlinux-<kver>`) and uploads it as `vmlinuz`, and uploads its initramfs as `initramfs.img` whatever the distro calls it (`initramfs-<kver>.img` on RHEL / Rocky / Fedora, `initrd-<kver>` or `initrd.img-<kver>` on Debian / Ubuntu). Each tag gets its own directory, so the path identifies the image and consumers don't need to know the kernel version to find its boot files. The fixed `rootfs.squashfs` name also matters for `--skip-if-exists` and `promote`, which probe it before any image is pulled or mounted, so its key has to be derivable from `prefix`/`tag`/`arch` alone.
 
-| Distro family | Kernel object | Initramfs object |
-|---|---|---|
-| RHEL / Rocky / Fedora | `vmlinuz-6.12.0-55.94.1.el10_0.x86_64` | `initramfs-6.12.0-55.94.1.el10_0.x86_64.img` |
-| Debian | `vmlinuz-6.1.0-18-amd64` | `initrd-6.1.0-18-amd64` |
-| Ubuntu | `vmlinuz-5.15.0-91-generic` | `initrd.img-5.15.0-91-generic` |
+### `promote-squashfs` (S3 only)
 
-This lets a consumer pin a node to a specific kernel build straight from the object key. It cannot collide, because each tag already gets its own directory. `rootfs.squashfs` deliberately keeps a fixed, version-independent name: `--skip-if-exists` and `promote` probe it before any image is pulled or mounted, so its key has to be derivable from `prefix`/`tag`/`arch` alone.
+`promote-squashfs: false` on an S3 publish block skips the SquashFS materialization
+during `promote --to s3`. Only the kernel and initramfs are uploaded; the
+`rootfs.squashfs` file is omitted.
 
-> **Compatibility note:** builds before this change published bare `vmlinuz` and `initramfs.img`. Consumers that matched those exact names must glob `vmlinuz*` / `initramfs*` (or `initrd*`) instead.
+Use this when S3 is only for network boot (PXE) and you handle SquashFS
+distribution separately — for example, via a distinct `promote --to squashfs`
+step that writes a local filesystem image. This avoids storing duplicate rootfs
+data in S3 and speeds up the S3 promotion.
+
+```yaml
+publish:
+  - type: s3
+    url: https://s3.amazonaws.com
+    bucket: boot-images
+    prefix: compute/
+    promote-only: true
+    promote-squashfs: false
+```
+
+Defaults to `true`, so existing configs that promote to S3 continue to upload
+all three artifacts (rootfs/kernel/initramfs).
+
+### `include-kernel-version` (S3 only, promote-time only)
+
+`include-kernel-version: true` on an S3 publish block includes the kernel version
+in the boot artifact file names during **promotion**. When enabled, the kernel
+and initramfs are uploaded as:
+
+```
+<prefix><tag>/<arch>/vmlinuz-<kernel-version>
+<prefix><tag>/<arch>/initramfs-<kernel-version>.img
+```
+
+Instead of the generic names (`vmlinuz`, `initramfs.img`), the files carry the
+actual kernel version (e.g., `vmlinuz-5.14.0-427.el9.x86_64`,
+`initramfs-5.14.0-427.el9.x86_64.img`).
+
+Use this when you need to distinguish multiple images with the same release tag
+but different kernels, or when external tooling requires the kernel version in
+the artifact names.
+
+```yaml
+publish:
+  - type: s3
+    url: https://s3.amazonaws.com
+    bucket: boot-images
+    prefix: compute/
+    include-kernel-version: true
+    promote-only: true
+```
+
+**Promote-only:** This option only affects `promote --to s3`. During build-time
+S3 publishing, the kernel version is not yet known when existence checks run, so
+`--skip-if-exists` cannot work with this option enabled. If you combine
+`include-kernel-version: true` with `promote-squashfs: false`, build-time
+existence checks will always report "not found" and force a rebuild on every run.
+For this reason, `include-kernel-version` is typically used with `promote-only:
+true` to limit its impact to the promotion step.
+
+Defaults to `false`, so existing configs keep using the generic names where the
+tag's directory already identifies the image.
 
 ## Manifests
 

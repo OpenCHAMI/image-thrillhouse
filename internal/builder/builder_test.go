@@ -331,7 +331,7 @@ func (p *orderRecordingPublisher) Publish(ctx context.Context, c container.Conta
 	return nil
 }
 
-func (p *orderRecordingPublisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (p *orderRecordingPublisher) Exists(ctx context.Context, name string, tags []string, _ string) (bool, error) {
 	return false, nil
 }
 

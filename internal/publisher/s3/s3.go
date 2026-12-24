@@ -30,12 +30,14 @@ import (
 // S3Publisher uploads boot images to S3-compatible storage.
 // It creates a SquashFS rootfs and uploads it along with the kernel and initramfs.
 type S3Publisher struct {
-	endpoint  string // S3 endpoint URL
-	bucket    string // S3 bucket name
-	prefix    string // S3 key prefix
-	arch      string // target arch for the key layout ("" omits the arch segment)
-	accessKey string // AWS access key ID
-	secretKey string // AWS secret access key
+	endpoint             string // S3 endpoint URL
+	bucket               string // S3 bucket name
+	prefix               string // S3 key prefix
+	arch                 string // target arch for the key layout ("" omits the arch segment)
+	accessKey            string // AWS access key ID
+	secretKey            string // AWS secret access key
+	promoteSquashfs      bool   // whether to include SquashFS during promote (default: true)
+	includeKernelVersion bool   // whether to include kernel version in file names (default: false)
 }
 
 // New creates a new S3Publisher with the specified configuration.
@@ -49,15 +51,33 @@ type S3Publisher struct {
 //     arch path segment (single-arch / non-manifest builds)
 //   - accessKey: AWS access key ID or S3-compatible access key
 //   - secretKey: AWS secret access key or S3-compatible secret
-func New(endpoint, bucket, prefix, arch, accessKey, secretKey string) *S3Publisher {
+//   - promoteSquashfs: whether to include SquashFS during promote (default: true)
+//   - includeKernelVersion: whether to include kernel version in file names (default: false)
+func New(endpoint, bucket, prefix, arch, accessKey, secretKey string, promoteSquashfs bool, includeKernelVersion bool) *S3Publisher {
 	return &S3Publisher{
-		endpoint:  endpoint,
-		bucket:    bucket,
-		prefix:    prefix,
-		arch:      arch,
-		accessKey: accessKey,
-		secretKey: secretKey,
+		endpoint:             endpoint,
+		bucket:               bucket,
+		prefix:               prefix,
+		arch:                 arch,
+		accessKey:            accessKey,
+		secretKey:            secretKey,
+		promoteSquashfs:      promoteSquashfs,
+		includeKernelVersion: includeKernelVersion,
 	}
+}
+
+// IncludeKernelVersion reports whether this publisher uses versioned kernel
+// file names (vmlinuz-<kver>, initramfs-<kver>.img).
+func (s *S3Publisher) IncludeKernelVersion() bool {
+	return s.includeKernelVersion
+}
+
+// FindBootKernelVersion extracts the kernel version from a mounted image rootfs.
+// It returns the kernel version of the default kernel (via /vmlinuz or /boot/vmlinuz
+// symlinks) or the highest kernel version if no default link exists.
+func FindBootKernelVersion(mountPath string) (string, error) {
+	boot, err := fsutil.FindBootFiles(mountPath)
+	return boot.KernelVersion, err
 }
 
 // baseKey returns the directory all of a tag's boot artifacts live under:
@@ -86,38 +106,39 @@ func (s *S3Publisher) rootfsKey(tag string) string {
 // objectKeys returns the S3 keys for a tag's three boot artifacts, laid out as
 //
 //	<prefix><tag>/<arch>/rootfs.squashfs
-//	<prefix><tag>/<arch>/vmlinuz-<kernel-version>
-//	<prefix><tag>/<arch>/initramfs-<kernel-version>.img
+//	<prefix><tag>/<arch>/vmlinuz[-<kver>]
+//	<prefix><tag>/<arch>/initramfs[-<kver>].img
 //
-// The kernel and initramfs keep the exact filename they carry inside the
-// image's /boot, so the kernel version stays visible in the object key and the
-// distro's own naming convention is preserved verbatim: RHEL/Rocky/Fedora
-// publish initramfs-<kver>.img while Debian/Ubuntu publish initrd-<kver> or
-// initrd.img-<kver>. Callers pass the basenames discovered by findInitramfs
-// and the vmlinuz probe rather than a reconstructed name, so the key can never
-// disagree with the bytes that were uploaded.
-//
-// Keeping the version in the key matters to consumers that must pin a node to
-// a specific kernel build (and matches image-builder, whose S3 layout also
-// carries the version); it costs nothing here because each tag already has its
-// own directory, so two kernel versions under one tag cannot collide.
-func (s *S3Publisher) objectKeys(tag, kernelName, initramfsName string) (rootfs, kernel, initramfs string) {
+// When includeKernelVersion is false (default), the kernel and initramfs get
+// fixed, generic names regardless of the kernel version or the distro's /boot
+// naming convention (initramfs-<kver>.img, initrd-<kver>, initrd.img-<kver>).
+// Each tag already has its own directory, so the path identifies the image and
+// consumers can find its boot artifacts without knowing which kernel it carries.
+// When includeKernelVersion is true, the kernel version is appended to the file
+// names to distinguish multiple images with the same release tag but different
+// kernels.
+func (s *S3Publisher) objectKeys(tag, kernelVersion string) (rootfs, kernel, initramfs string) {
 	base := s.baseKey(tag)
-	return base + "rootfs.squashfs", base + kernelName, base + initramfsName
+	rootfsKey := base + "rootfs.squashfs"
+	if s.includeKernelVersion && kernelVersion != "" {
+		return rootfsKey, base + "vmlinuz-" + kernelVersion, base + "initramfs-" + kernelVersion + ".img"
+	}
+	return rootfsKey, base + "vmlinuz", base + "initramfs.img"
 }
 
 // Publish creates a SquashFS image and uploads it to S3 along with kernel and initramfs.
 //
 // The upload structure is a self-contained directory per tag (see objectKeys):
 //   - s3://<bucket>/<prefix><tag>/<arch>/rootfs.squashfs
-//   - s3://<bucket>/<prefix><tag>/<arch>/vmlinuz-<kernel-version>
-//   - s3://<bucket>/<prefix><tag>/<arch>/initramfs-<kernel-version>.img
-//
-// The kernel and initramfs objects keep the filename they had in the image's
-// /boot, so the kernel version is part of the key and the distro's naming
-// convention (initramfs-*.img, initrd-*, initrd.img-*) is preserved.
+//   - s3://<bucket>/<prefix><tag>/<arch>/vmlinuz
+//   - s3://<bucket>/<prefix><tag>/<arch>/initramfs.img
 //
 // The <arch> segment is omitted when the publisher has no arch configured.
+//
+// Whether to create/upload the SquashFS image is controlled by the
+// promoteSquashfs field set at construction time. This field only impacts
+// promotion: build-time S3 publishing always includes the rootfs, while
+// promote --to s3 respects the promote-squashfs setting.
 //
 // Note: Labels are not uploaded to S3 as they are only relevant for OCI images.
 func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name string, tags []string, labels map[string]string) error {
@@ -139,52 +160,52 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 
 	mountPath := c.MountPath()
 
-	// Step 1: Find kernel, vmlinuz and initramfs
+	// Step 1: Pick the kernel the image boots and find its initramfs.
 	boot, err := fsutil.FindBootFiles(mountPath)
 	if err != nil {
 		return fmt.Errorf("find boot files: %w", err)
 	}
-	log.Info("found boot files", "version", boot.KernelVersion, "vmlinuz", boot.Vmlinuz, "initramfs", boot.Initramfs)
+	log.Info("found initramfs", "path", boot.Initramfs, "kernel_version", boot.KernelVersion)
+	log.Info("found vmlinuz", "path", boot.Vmlinuz)
 
-	// Step 2: Create SquashFS image
-	squashfsPath, err := s.createSquashFS(ctx, mountPath, name, tag)
-	if err != nil {
-		return fmt.Errorf("create squashfs: %w", err)
-	}
-	defer os.Remove(squashfsPath)
-	log.Info("created squashfs", "path", squashfsPath)
-
-	// Step 3: Create S3 client
+	// Step 2: Create S3 client
 	client, err := s.createS3Client(ctx)
 	if err != nil {
 		return fmt.Errorf("create S3 client: %w", err)
 	}
 
-	uploader := manager.NewUploader(client)
+	uploader := newUploader(client)
 
-	// Key the kernel/initramfs objects off the discovered source filenames so
-	// the published key always names the bytes actually uploaded, including
-	// the kernel version.
-	rootfsKey, vmlinuzKey, initramfsKey := s.objectKeys(
-		tag, filepath.Base(boot.Vmlinuz), filepath.Base(boot.Initramfs))
+	rootfsKey, vmlinuzKey, initramfsKey := s.objectKeys(tag, boot.KernelVersion)
 
-	// Step 4: Upload rootfs
-	if err := s.uploadFile(ctx, uploader, squashfsPath, rootfsKey); err != nil {
-		return fmt.Errorf("upload rootfs: %w", err)
+	// Step 3: Create and upload rootfs (SquashFS) if enabled
+	if s.promoteSquashfs {
+		squashfsPath, err := s.createSquashFS(ctx, mountPath, name, tag)
+		if err != nil {
+			return fmt.Errorf("create squashfs: %w", err)
+		}
+		defer os.Remove(squashfsPath)
+		log.Info("created squashfs", "path", squashfsPath)
+
+		if err := s.uploadFile(ctx, uploader, squashfsPath, rootfsKey); err != nil {
+			return fmt.Errorf("upload rootfs: %w", err)
+		}
+		log.Info("uploaded rootfs", "key", rootfsKey)
+	} else {
+		log.Info("skipping squashfs materialization (promote-squashfs=false)")
 	}
-	log.Info("uploaded rootfs", "key", rootfsKey)
 
-	// Step 5: Upload kernel
+	// Step 4: Upload kernel
 	if err := s.uploadFile(ctx, uploader, boot.Vmlinuz, vmlinuzKey); err != nil {
 		return fmt.Errorf("upload vmlinuz: %w", err)
 	}
-	log.Info("uploaded vmlinuz", "key", vmlinuzKey)
+	log.Info("uploaded vmlinuz", "key", vmlinuzKey, "source", filepath.Base(boot.Vmlinuz))
 
-	// Step 6: Upload initramfs
+	// Step 5: Upload initramfs
 	if err := s.uploadFile(ctx, uploader, boot.Initramfs, initramfsKey); err != nil {
 		return fmt.Errorf("upload initramfs: %w", err)
 	}
-	log.Info("uploaded initramfs", "key", initramfsKey)
+	log.Info("uploaded initramfs", "key", initramfsKey, "source", filepath.Base(boot.Initramfs))
 
 	log.Info("published to s3")
 	return nil
@@ -232,6 +253,27 @@ func (s *S3Publisher) createS3Client(ctx context.Context) (*s3.Client, error) {
 	return client, nil
 }
 
+// newUploader returns a multipart uploader for client.
+//
+// manager.Uploader keeps its own request-checksum policy (default
+// "when_supported") and does not read the client's. As a result the standard
+// AWS_REQUEST_CHECKSUM_CALCULATION environment variable (or the shared-config
+// equivalent) reaches the S3 client but not the uploader: for multipart uploads
+// the uploader still selects CRC32 for every part, which the SDK sends as a
+// trailing checksum (aws-chunked) over HTTPS. Some S3-compatible stores, for
+// example Dell PowerScale (OneFS), reject such parts with a 500 InternalError.
+//
+// Mirror the client's resolved setting so the uploader and the client agree.
+// With nothing configured the client reports "when_supported" and the uploader
+// behaves exactly as before.
+func newUploader(client *s3.Client) *manager.Uploader {
+	return manager.NewUploader(client, func(u *manager.Uploader) {
+		if mode := client.Options().RequestChecksumCalculation; mode != aws.RequestChecksumCalculationUnset {
+			u.RequestChecksumCalculation = mode
+		}
+	})
+}
+
 // uploadFile uploads a file to S3
 func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader, filePath, key string) error {
 	file, err := os.Open(filePath)
@@ -252,9 +294,16 @@ func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader
 	return nil
 }
 
-// Exists reports whether this image is already materialized in S3. It probes
-// the rootfs key for the primary (first) tag — the tag-identifying artifact —
-// which is fully determined by prefix + tag + arch, so no container is needed.
+// Exists reports whether this image is already materialized in S3. When
+// promoteSquashfs is true, it probes the rootfs key for the primary (first)
+// tag — the tag-identifying artifact — which is fully determined by prefix +
+// tag + arch, so no container is needed.
+//
+// When promoteSquashfs is false, rootfs.squashfs is never uploaded, so Exists
+// probes the kernel and initramfs instead. Those are the only artifacts that
+// will be present in that mode, and their presence confirms the image was
+// previously published.
+//
 // This is also why the rootfs key deliberately carries no kernel version:
 // Exists runs before any image is pulled or mounted, so a version-bearing key
 // would be unknowable here and the --skip-if-exists guard could never fire.
@@ -271,7 +320,7 @@ func (s *S3Publisher) uploadFile(ctx context.Context, uploader *manager.Uploader
 // 5xx) surfaces as (false, err) so callers fail loud rather than silently
 // rebuilding or overwriting on an infra outage. name is unused — the S3 key
 // layout is keyed by tag and arch, not by image name.
-func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string) (bool, error) {
+func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string, kernelVersion string) (bool, error) {
 	if len(tags) == 0 {
 		return false, nil
 	}
@@ -279,6 +328,21 @@ func (s *S3Publisher) Exists(ctx context.Context, name string, tags []string) (b
 	if err != nil {
 		return false, fmt.Errorf("create S3 client: %w", err)
 	}
+
+	// When squashfs is disabled, probe kernel/initramfs instead of rootfs.
+	if !s.promoteSquashfs {
+		_, kernelKey, initramfsKey := s.objectKeys(tags[0], kernelVersion)
+		kernelExists, err := s.objectExists(ctx, client, kernelKey)
+		if err != nil {
+			return false, err
+		}
+		initramfsExists, err := s.objectExists(ctx, client, initramfsKey)
+		if err != nil {
+			return false, err
+		}
+		return kernelExists && initramfsExists, nil
+	}
+
 	return s.objectExists(ctx, client, s.rootfsKey(tags[0]))
 }
 

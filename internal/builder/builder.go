@@ -19,7 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mattn/go-shellwords"
 	"github.com/openchami/image-thrillhouse/internal/backend"
 	"github.com/openchami/image-thrillhouse/internal/config"
 	"github.com/openchami/image-thrillhouse/internal/container"
@@ -693,11 +692,8 @@ func (b *Builder) runCommands(ctx context.Context, c container.Container) error 
 		switch cmd.Type() {
 		case config.CommandRun:
 			log.Debug("executing run command", "index", i, "run", cmd.Run)
-			// Parse the command string into parts (handles quoting properly)
-			parts, err := shellwords.Parse(cmd.Run)
-			if err != nil {
-				return fmt.Errorf("parse command %q: %w", cmd.Run, err)
-			}
+			// Use bash to run commands so things like subcommands and pipes will work
+			parts := []string{"bash", "-eo", "pipefail", "-c", cmd.Run}
 			if err := container.RunCmd(ctx, c, "builder", parts, container.RunModeContainer, opts...); err != nil {
 				return fmt.Errorf("run %s: %w", cmd.Run, err)
 			}
@@ -874,9 +870,15 @@ func publisherNames(ps []publisher.Publisher) []string {
 // allExist reports whether the given (name, tags) pair already exists at
 // every configured publish destination. Used to short-circuit a build when
 // the target image is already published.
+//
+// For S3 publishers with includeKernelVersion=true and promoteSquashfs=false,
+// the kernel version is unknown at build-time (it's discovered during Publish).
+// In that case we pass an empty kernelVersion, which causes Exists to probe
+// both versioned and non-versioned keys to handle the case where a previous
+// run may have uploaded with either naming scheme.
 func (b *Builder) allExist(ctx context.Context, name string, tags []string) (bool, error) {
 	for _, p := range b.publishers {
-		exists, err := p.Exists(ctx, name, tags)
+		exists, err := p.Exists(ctx, name, tags, "")
 		if err != nil {
 			return false, fmt.Errorf("check exists %T: %w", p, err)
 		}

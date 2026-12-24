@@ -105,6 +105,7 @@ publish:
   - type: local
   - type: squashfs
     path: /output/images        # writes <meta.name>-<meta.tags[0]>.{squashfs,vmlinuz,initramfs.img}
+                                # (multi-arch builds add -<arch> after the tag)
 ```
 
 For a bootable output, the built image must already contain a versioned kernel

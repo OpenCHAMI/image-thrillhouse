@@ -112,6 +112,7 @@ type Directory struct {
 	PreserveOwnership bool     `yaml:"preserve_ownership"` // Optional: keep host ownership; mutually exclusive with Owner
 	Excludes          []string `yaml:"excludes"`           // Optional: .containerignore-style exclude patterns
 	ContentsOnly      *bool    `yaml:"contents_only"`      // Optional: default true. Copy src/. into path; false copies src as a subdir
+	ExcludeFromTag    bool     `yaml:"exclude_from_tag"`   // Optional: Exclude the directory from the tag hash
 }
 
 // gitExcludes drops git bookkeeping from both the copy and the tag hash.
@@ -177,10 +178,16 @@ type Actions struct {
 // Install specifies packages, groups, and modules to install.
 // Not all package managers support all options (e.g., zypper doesn't support groups).
 type Install struct {
-	Packages       []string `yaml:"packages"`        // Individual packages to install
-	Groups         []string `yaml:"groups"`          // Package groups to install (DNF only)
-	Modules        []Module `yaml:"modules"`         // DNF modules to enable/install (DNF only)
-	RemovePackages []string `yaml:"remove_packages"` // Packages to remove after installation
+	PreInstall     []PreInstall `yaml:"pre_install"`     // Commands to run befoer the install operations
+	Packages       []string     `yaml:"packages"`        // Individual packages to install
+	Groups         []string     `yaml:"groups"`          // Package groups to install (DNF only)
+	Modules        []Module     `yaml:"modules"`         // DNF modules to enable/install (DNF only)
+	RemovePackages []string     `yaml:"remove_packages"` // Packages to remove after installation
+}
+
+// PreInstall represents the pre-install operations
+type PreInstall struct {
+	Run string `yaml:"run"` // Command to run as part of pre-install
 }
 
 // Module represents a DNF module operation.
@@ -238,6 +245,20 @@ type Publish struct {
 	// rebuild uploading a rootfs nobody boots. Defaults to false, so existing
 	// configs keep publishing at build time.
 	PromoteOnly bool `yaml:"promote-only"`
+
+	// PromoteSquashfs controls whether the S3 publisher also materializes a
+	// SquashFS image during `promote --to s3`. When true (default), S3 promote
+	// uploads both boot artifacts (rootfs/kernel/initramfs) and a SquashFS image.
+	// When false, S3 promote skips the SquashFS materialization. This is useful
+	// when S3 is only for network boot and a separate `promote --to squashfs`
+	// handles local image creation.
+	PromoteSquashfs *bool `yaml:"promote-squashfs"`
+
+	// IncludeKernelVersion controls whether the S3 publisher includes the kernel
+	// version in the boot artifact file names (vmlinuz and initramfs). When false
+	// (default), files are named generically (vmlinuz, initramfs.img). When true,
+	// files include the kernel version (e.g., vmlinuz-5.14.0-427, initramfs-5.14.0-427.img).
+	IncludeKernelVersion *bool `yaml:"include-kernel-version"`
 }
 
 // Used for switch-case so I can make things easier add in the future

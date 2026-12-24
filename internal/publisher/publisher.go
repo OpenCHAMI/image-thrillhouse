@@ -23,5 +23,5 @@ type Publisher interface {
 	// "rebuild", the conservative direction for skip-if-exists. Genuine errors
 	// (auth, network) must be returned rather than reported as absent, so a
 	// build fails loud instead of silently rebuilding on an outage.
-	Exists(ctx context.Context, name string, tags []string) (bool, error)
+	Exists(ctx context.Context, name string, tags []string, kernelVersion string) (bool, error)
 }
