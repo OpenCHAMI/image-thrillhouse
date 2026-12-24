@@ -326,10 +326,12 @@ One or more publish targets. Each runs after a successful build.
 publish:
   - type: local                # Commit to local container storage
 
-  - type: squashfs             # Create SquashFS image
-    path: /output/images       # Output directory; file is written as
-                               # <meta.name>-<meta.tags[0]>.squashfs (single-arch)
-                               # <meta.name>-<meta.tags[0]>-<arch>.squashfs (multi-arch)
+  - type: squashfs             # Create SquashFS image plus boot files
+    path: /output/images       # Output directory; files are written as
+                               # <meta.name>-<meta.tags[0]>.squashfs
+                               # <meta.name>-<meta.tags[0]>.vmlinuz
+                               # <meta.name>-<meta.tags[0]>.initramfs.img
+                               # (multi-arch: <meta.name>-<meta.tags[0]>-<arch>.*)
     promote-only: true         # Optional: destination only; build never writes here
 
   - type: registry             # Push to container registry
@@ -344,6 +346,12 @@ publish:
     promote-squashfs: false    # Optional: skip SquashFS during `promote --to s3` (default: true)
     include-kernel-version: false  # Optional: include kernel version in boot artifact names (default: false)
 ```
+
+The SquashFS publisher writes the image's kernel and initramfs next to the `.squashfs`, the same three artifacts the S3 publisher uploads. It exports existing boot files; it does not generate them. For a bootable image, the build must provide a kernel in `/boot` (`vmlinuz-<version>`, `Image-<version>` or `vmlinux-<version>`) and a matching initramfs: `initramfs-<version>.img` (RHEL/Rocky/Fedora), `initrd-<version>` (Debian/SUSE), or `initrd.img-<version>` (Ubuntu).
+
+Both publishers choose the kernel the same way. Only kernels with a matching initramfs count, and rescue and kdump images are ignored. The kernel that the `/vmlinuz` or `/boot/vmlinuz` symlink points at wins; otherwise the highest version does. Module directories left in `/lib/modules` by a removed kernel don't affect the choice.
+
+If the image has no kernel installed (missing or empty `/lib/modules`, and no kernel with a matching initramfs in `/boot`), the SquashFS publisher writes only the `.squashfs` and logs a warning. If `/lib/modules` lists a kernel but `/boot` has no kernel with a matching initramfs, publishing fails before the `.squashfs` is written. Ensure the image's package installation and any kernel post-install hooks complete successfully before publishing.
 
 S3 publishing reads credentials from the `S3_ACCESS` and `S3_SECRET` environment variables.
 

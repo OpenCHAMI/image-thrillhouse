@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -77,10 +76,8 @@ func (s *S3Publisher) IncludeKernelVersion() bool {
 // It returns the kernel version of the default kernel (via /vmlinuz or /boot/vmlinuz
 // symlinks) or the highest kernel version if no default link exists.
 func FindBootKernelVersion(mountPath string) (string, error) {
-	// Create a temporary S3Publisher to reuse its findBootInitramfs logic
-	pub := &S3Publisher{}
-	_, _, kver, err := pub.findBootInitramfs(mountPath)
-	return kver, err
+	boot, err := fsutil.FindBootFiles(mountPath)
+	return boot.KernelVersion, err
 }
 
 // baseKey returns the directory all of a tag's boot artifacts live under:
@@ -164,12 +161,12 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 	mountPath := c.MountPath()
 
 	// Step 1: Pick the kernel the image boots and find its initramfs.
-	initramfsPath, vmlinuzPath, kernelVersion, err := s.findBootInitramfs(mountPath)
+	boot, err := fsutil.FindBootFiles(mountPath)
 	if err != nil {
-		return fmt.Errorf("find initramfs: %w", err)
+		return fmt.Errorf("find boot files: %w", err)
 	}
-	log.Info("found initramfs", "path", initramfsPath, "kernel_version", kernelVersion)
-	log.Info("found vmlinuz", "path", vmlinuzPath)
+	log.Info("found initramfs", "path", boot.Initramfs, "kernel_version", boot.KernelVersion)
+	log.Info("found vmlinuz", "path", boot.Vmlinuz)
 
 	// Step 2: Create S3 client
 	client, err := s.createS3Client(ctx)
@@ -179,7 +176,7 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 
 	uploader := newUploader(client)
 
-	rootfsKey, vmlinuzKey, initramfsKey := s.objectKeys(tag, kernelVersion)
+	rootfsKey, vmlinuzKey, initramfsKey := s.objectKeys(tag, boot.KernelVersion)
 
 	// Step 3: Create and upload rootfs (SquashFS) if enabled
 	if s.promoteSquashfs {
@@ -199,273 +196,19 @@ func (s *S3Publisher) Publish(ctx context.Context, c container.Container, name s
 	}
 
 	// Step 4: Upload kernel
-	if err := s.uploadFile(ctx, uploader, vmlinuzPath, vmlinuzKey); err != nil {
+	if err := s.uploadFile(ctx, uploader, boot.Vmlinuz, vmlinuzKey); err != nil {
 		return fmt.Errorf("upload vmlinuz: %w", err)
 	}
-	log.Info("uploaded vmlinuz", "key", vmlinuzKey, "source", filepath.Base(vmlinuzPath))
+	log.Info("uploaded vmlinuz", "key", vmlinuzKey, "source", filepath.Base(boot.Vmlinuz))
 
 	// Step 5: Upload initramfs
-	if err := s.uploadFile(ctx, uploader, initramfsPath, initramfsKey); err != nil {
+	if err := s.uploadFile(ctx, uploader, boot.Initramfs, initramfsKey); err != nil {
 		return fmt.Errorf("upload initramfs: %w", err)
 	}
-	log.Info("uploaded initramfs", "key", initramfsKey, "source", filepath.Base(initramfsPath))
+	log.Info("uploaded initramfs", "key", initramfsKey, "source", filepath.Base(boot.Initramfs))
 
 	log.Info("published to s3")
 	return nil
-}
-
-// initramfsPatterns are the /boot initramfs naming conventions, as
-// prefix/suffix pairs around the kernel version: initramfs-<kver>.img
-// (RHEL/Rocky/Fedora), initrd-<kver> and initrd.img-<kver> (Debian/Ubuntu).
-var initramfsPatterns = []struct{ prefix, suffix string }{
-	{"initramfs-", ".img"},
-	{"initrd.img-", ""},
-	{"initrd-", ""},
-}
-
-// initramfsKernelVersion extracts the kernel version from an initramfs
-// filename, reporting false if the name matches no known convention.
-func initramfsKernelVersion(name string) (string, bool) {
-	for _, p := range initramfsPatterns {
-		if strings.HasPrefix(name, p.prefix) && strings.HasSuffix(name, p.suffix) {
-			kver := strings.TrimSuffix(strings.TrimPrefix(name, p.prefix), p.suffix)
-			if kver != "" {
-				return kver, true
-			}
-		}
-	}
-	return "", false
-}
-
-// kernelPrefixes are the /boot names of a bootable kernel, as prefixes of the
-// kernel version, in order of preference: vmlinuz-<kver> on most distros and
-// architectures, Image-<kver> on SUSE aarch64, which ships no vmlinuz-<kver>,
-// and the uncompressed vmlinux-<kver>. The name must match exactly, so the
-// gzipped vmlinux-<kver>.gz, which isn't bootable, never counts as a kernel.
-var kernelPrefixes = []string{"vmlinuz-", "Image-", "vmlinux-"}
-
-// findKernel returns the path of the bootable kernel for kver in bootPath,
-// reporting false if there is none.
-func findKernel(bootPath, kver string) (string, bool) {
-	for _, prefix := range kernelPrefixes {
-		p := filepath.Join(bootPath, prefix+kver)
-		if _, err := os.Stat(p); err == nil {
-			return p, true
-		}
-	}
-	return "", false
-}
-
-// defaultKernelLinks are the symlinks some distros maintain to the kernel the
-// image boots by default (Debian/Ubuntu's linux-base keeps /vmlinuz, or
-// /boot/vmlinuz when /boot is a separate filesystem; SUSE keeps /boot/vmlinuz).
-// Paths are relative to the image root.
-var defaultKernelLinks = []string{"vmlinuz", "boot/vmlinuz"}
-
-// defaultLinkTargetPatterns are the target names, as prefix/suffix pairs around
-// the kernel version, a default-kernel symlink may point at. Besides the
-// bootable kernel names, SUSE aarch64 points /boot/vmlinuz at the gzipped ELF
-// vmlinux-<kver>.gz. That file isn't bootable and is never uploaded, but it
-// still names the default kernel version. The .gz pattern must come before
-// the bare vmlinux- one, or ".gz" would end up in the version.
-var defaultLinkTargetPatterns = []struct{ prefix, suffix string }{
-	{"vmlinuz-", ""},
-	{"Image-", ""},
-	{"vmlinux-", ".gz"},
-	{"vmlinux-", ""},
-}
-
-// findBootInitramfs picks the kernel the image boots and returns its initramfs
-// and kernel paths along with the kernel version. /lib/modules can't be used
-// for this: images often carry modules for several kernels, and directory
-// order says nothing about which one is the default.
-//
-// Candidates are /boot initramfs images with a matching kernel (see
-// kernelPrefixes), which excludes kdump images (initramfs-<kver>kdump.img).
-// Rescue images (initramfs-0-rescue-<machine-id>.img) do have a matching
-// vmlinuz but are a generic fallback, so they are skipped explicitly.
-//
-// Among the candidates, the kernel a default-kernel symlink points at wins.
-// Otherwise the highest kernel version wins, compared the way RPM compares
-// versions (see compareKernelVersions), which is also the kernel a package
-// manager install leaves as the default. File modification times are
-// deliberately ignored: rebuilding an older kernel's initramfs would otherwise
-// make it look like the default.
-func (s *S3Publisher) findBootInitramfs(mountPath string) (initramfsPath, kernelPath, kernelVersion string, err error) {
-	bootPath := filepath.Join(mountPath, "boot")
-	entries, err := os.ReadDir(bootPath)
-	if err != nil {
-		return "", "", "", fmt.Errorf("read /boot: %w", err)
-	}
-
-	// candidates maps kernel version to initramfs filename. Patterns are
-	// tried in initramfsPatterns order, so if one kernel somehow has
-	// initramfs files under two conventions, the first convention wins.
-	candidates := map[string]string{}
-	kernels := map[string]string{}
-	for _, entry := range entries {
-		name := entry.Name()
-		kver, ok := initramfsKernelVersion(name)
-		if !ok || strings.Contains(kver, "-rescue-") {
-			continue
-		}
-		info, err := os.Stat(filepath.Join(bootPath, name))
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		kernel, ok := findKernel(bootPath, kver)
-		if !ok {
-			continue
-		}
-		kernels[kver] = kernel
-		if prev, ok := candidates[kver]; !ok || initramfsPatternRank(name) < initramfsPatternRank(prev) {
-			candidates[kver] = name
-		}
-	}
-	if len(candidates) == 0 {
-		return "", "", "", fmt.Errorf("no initramfs with a matching kernel (%s<kver>) found in /boot",
-			strings.Join(kernelPrefixes, "<kver> or "))
-	}
-
-	if kver, ok := defaultKernelVersion(mountPath); ok {
-		if name, ok := candidates[kver]; ok {
-			return filepath.Join(bootPath, name), kernels[kver], kver, nil
-		}
-	}
-
-	for kver := range candidates {
-		if kernelVersion == "" || compareKernelVersions(kver, kernelVersion) > 0 {
-			kernelVersion = kver
-		}
-	}
-	return filepath.Join(bootPath, candidates[kernelVersion]), kernels[kernelVersion], kernelVersion, nil
-}
-
-// initramfsPatternRank returns the index of the first initramfsPatterns entry
-// that name matches, or len(initramfsPatterns) if none does.
-func initramfsPatternRank(name string) int {
-	for i, p := range initramfsPatterns {
-		if strings.HasPrefix(name, p.prefix) && strings.HasSuffix(name, p.suffix) {
-			return i
-		}
-	}
-	return len(initramfsPatterns)
-}
-
-// defaultKernelVersion reports the kernel version named by the first
-// default-kernel symlink (see defaultKernelLinks) whose target matches
-// defaultLinkTargetPatterns. Only the link target's name is used, so an absolute
-// target inside the image is never resolved against the host filesystem.
-func defaultKernelVersion(mountPath string) (string, bool) {
-	for _, link := range defaultKernelLinks {
-		target, err := os.Readlink(filepath.Join(mountPath, link))
-		if err != nil {
-			continue
-		}
-		name := filepath.Base(target)
-		for _, p := range defaultLinkTargetPatterns {
-			if strings.HasPrefix(name, p.prefix) && strings.HasSuffix(name, p.suffix) {
-				if kver := strings.TrimSuffix(strings.TrimPrefix(name, p.prefix), p.suffix); kver != "" {
-					return kver, true
-				}
-			}
-		}
-	}
-	return "", false
-}
-
-// compareKernelVersions compares two kernel versions, returning -1, 0 or 1.
-// It follows RPM's rpmvercmp: both strings are split into runs of digits and
-// runs of letters (everything else separates runs). Digit runs compare
-// numerically, so 6.10 > 6.9 and 5.14.0-427 > 5.14.0-362; letter runs compare
-// lexically; a digit run beats a letter run; and when one version runs out of
-// runs first, the longer one is newer. A tilde sorts before everything,
-// including the end of the string, so 6.1~rc1 < 6.1. Versions that compare
-// equal but differ textually (6.1-1 vs 6.1.1) fall back to string order so the
-// result is deterministic.
-func compareKernelVersions(a, b string) int {
-	if c := rpmvercmp(a, b); c != 0 {
-		return c
-	}
-	return strings.Compare(a, b)
-}
-
-func rpmvercmp(a, b string) int {
-	isDigit := func(c byte) bool { return c >= '0' && c <= '9' }
-	isAlpha := func(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
-	isAlnum := func(c byte) bool { return isDigit(c) || isAlpha(c) }
-
-	for {
-		// Skip separators, but stop at a tilde.
-		for a != "" && !isAlnum(a[0]) && a[0] != '~' {
-			a = a[1:]
-		}
-		for b != "" && !isAlnum(b[0]) && b[0] != '~' {
-			b = b[1:]
-		}
-
-		aTilde, bTilde := a != "" && a[0] == '~', b != "" && b[0] == '~'
-		switch {
-		case aTilde && bTilde:
-			a, b = a[1:], b[1:]
-			continue
-		case aTilde:
-			return -1
-		case bTilde:
-			return 1
-		}
-
-		if a == "" || b == "" {
-			switch {
-			case a == b:
-				return 0
-			case a == "":
-				return -1
-			default:
-				return 1
-			}
-		}
-
-		// Take the leading run of the same class from each side; the
-		// class is decided by a, and a run of the other class in b is
-		// empty.
-		class := isAlpha
-		if isDigit(a[0]) {
-			class = isDigit
-		}
-		run := func(s string) (string, string) {
-			i := 0
-			for i < len(s) && class(s[i]) {
-				i++
-			}
-			return s[:i], s[i:]
-		}
-		var aRun, bRun string
-		aRun, a = run(a)
-		bRun, b = run(b)
-
-		if bRun == "" {
-			// Different classes: digits are newer than letters.
-			if isDigit(aRun[0]) {
-				return 1
-			}
-			return -1
-		}
-
-		if isDigit(aRun[0]) {
-			aRun = strings.TrimLeft(aRun, "0")
-			bRun = strings.TrimLeft(bRun, "0")
-			if len(aRun) != len(bRun) {
-				if len(aRun) > len(bRun) {
-					return 1
-				}
-				return -1
-			}
-		}
-		if c := strings.Compare(aRun, bRun); c != 0 {
-			return c
-		}
-	}
 }
 
 // createSquashFS creates a SquashFS image in a temporary location
