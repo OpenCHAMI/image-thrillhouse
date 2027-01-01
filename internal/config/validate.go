@@ -41,6 +41,8 @@ var validPublisherTypes = map[string]bool{
 //   - squashfs requires path
 //   - registry requires url
 //   - s3 requires url and bucket
+//   - compression is registry-only; each entry needs a known format, an
+//     in-range level, and a format not already listed
 //
 // Credentials are deliberately NOT checked here. S3_ACCESS / S3_SECRET are a
 // build-time concern, and requiring them would make `validate` unusable in the
@@ -70,6 +72,37 @@ func (p *Publish) Validate() error {
 		if p.Bucket == "" {
 			return fmt.Errorf("s3 publisher requires bucket")
 		}
+	}
+	if len(p.Compression) > 0 && p.Type != "registry" {
+		return fmt.Errorf("compression is only supported by the registry publisher")
+	}
+	seen := map[string]bool{}
+	for i, c := range p.Compression {
+		if err := c.Validate(); err != nil {
+			return fmt.Errorf("compression %d: %w", i, err)
+		}
+		// The fallback moves on only when a format is rejected, so a second
+		// entry for the same format could never be reached usefully.
+		if seen[c.Format] {
+			return fmt.Errorf("compression %d: format %q is listed more than once", i, c.Format)
+		}
+		seen[c.Format] = true
+	}
+	return nil
+}
+
+// Validate checks that the format is known and the level, if set, is in range
+// for it.
+func (c *Compression) Validate() error {
+	if c.Format == "" {
+		return fmt.Errorf("format is required")
+	}
+	bounds, ok := compressionLevelRange[c.Format]
+	if !ok {
+		return fmt.Errorf("format %q is not supported (use %q or %q)", c.Format, CompressionZstd, CompressionGzip)
+	}
+	if c.Level != nil && (*c.Level < bounds[0] || *c.Level > bounds[1]) {
+		return fmt.Errorf("%s level %d is out of range %d-%d", c.Format, *c.Level, bounds[0], bounds[1])
 	}
 	return nil
 }

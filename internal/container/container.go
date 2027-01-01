@@ -152,7 +152,26 @@ type Container interface {
 
 	GetIsolation() define.Isolation
 
-	CommitToRegistry(ctx context.Context, ref string, tlsVerify bool) error
+	// CommitToRegistry commits the container and pushes it straight to ref.
+	CommitToRegistry(ctx context.Context, ref string, tlsVerify bool, opts RegistryCommitOptions) error
+}
+
+// RegistryCommitOptions controls how CommitToRegistry compresses layers. The
+// zero value keeps the containers/image default (gzip, reusing whatever
+// compressed blobs the registry already has).
+type RegistryCommitOptions struct {
+	// Compression sets the algorithm and level for layers the push has to
+	// compress. Nil keeps the containers/image default.
+	Compression *config.Compression
+
+	// ForceCompression requires every layer in the pushed manifest to use
+	// Compression, including reused parent layers, recompressing any that
+	// don't match. Without it, a layer may be reused in whatever format the
+	// registry already holds, which is what keeps a zstd child from
+	// re-uploading its gzip parent. A fallback after a rejected format needs
+	// it: the rejected attempt already uploaded the new layer in that format,
+	// and reusing it would send the registry the same rejected manifest.
+	ForceCompression bool
 }
 
 // OutputWriter is an io.Writer that can buffer output and flush it with error context.

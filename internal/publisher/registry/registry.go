@@ -18,17 +18,20 @@ import (
 	v2 "github.com/docker/distribution/registry/api/v2"
 	"go.podman.io/image/v5/copy"
 	"go.podman.io/image/v5/docker"
+	"go.podman.io/image/v5/manifest"
 	"go.podman.io/image/v5/signature"
 	"go.podman.io/image/v5/types"
 
+	"github.com/openchami/image-thrillhouse/internal/config"
 	"github.com/openchami/image-thrillhouse/internal/container"
 )
 
 // RegistryPublisher pushes container images to OCI-compatible registries.
 // It supports authentication and TLS verification options.
 type RegistryPublisher struct {
-	url       string // Registry URL (e.g., "registry.io/repo", "docker.io/username")
-	tlsVerify bool   // Whether to verify TLS certificates when pushing
+	url         string               // Registry URL (e.g., "registry.io/repo", "docker.io/username")
+	tlsVerify   bool                 // Whether to verify TLS certificates when pushing
+	compression []config.Compression // Ordered layer compression preferences; empty = library default
 }
 
 // New creates a new RegistryPublisher with the specified configuration.
@@ -36,13 +39,17 @@ type RegistryPublisher struct {
 // Parameters:
 //   - url: Registry URL prefix (e.g., "registry.io/myrepo" or "docker.io/username")
 //   - tlsVerify: Whether to verify TLS certificates (set false for self-signed certs)
+//   - compression: Optional ordered layer compression preferences. Each is
+//     tried in turn, moving on only when the registry rejects the manifest.
+//     None keeps the containers/image default (gzip).
 //
 // Authentication is handled through the system's container auth configuration
 // (typically ~/.docker/config.json or /run/containers/auth.json).
-func New(url string, tlsVerify bool) *RegistryPublisher {
+func New(url string, tlsVerify bool, compression ...config.Compression) *RegistryPublisher {
 	return &RegistryPublisher{
-		url:       url,
-		tlsVerify: tlsVerify,
+		url:         url,
+		tlsVerify:   tlsVerify,
+		compression: compression,
 	}
 }
 
@@ -63,8 +70,7 @@ func (r *RegistryPublisher) Publish(ctx context.Context, c container.Container, 
 		return fmt.Errorf("publish %s: at least one tag is required", name)
 	}
 	primary := fmt.Sprintf("%s/%s:%s", r.url, name, tags[0])
-	log.Info("pushing to registry", "ref", primary)
-	if err := c.CommitToRegistry(ctx, primary, r.tlsVerify); err != nil {
+	if err := r.push(ctx, c, primary); err != nil {
 		return fmt.Errorf("push %s: %w", primary, err)
 	}
 
@@ -78,6 +84,75 @@ func (r *RegistryPublisher) Publish(ctx context.Context, c container.Container, 
 	}
 	log.Info("pushed to registry", "name", name, "tags", tags)
 	return nil
+}
+
+// push commits the container to ref, walking the compression preference list.
+// A later entry is tried only when the registry rejected the manifest for the
+// previous one; auth, network, and other failures return immediately so they
+// aren't hidden behind a second, equally slow push. Each attempt is a full
+// commit, so a fallback costs one extra layer diff and compression pass.
+//
+// The first attempt lets containers/image reuse existing blobs in any format.
+// Fallback attempts force their format: the rejected attempt already uploaded
+// the new layer in the rejected format, and the blob info cache would
+// otherwise reuse it and send the same rejected manifest again.
+func (r *RegistryPublisher) push(ctx context.Context, c container.Container, ref string) error {
+	log := slog.With("component", "publisher.registry")
+	if len(r.compression) == 0 {
+		log.Info("pushing to registry", "ref", ref)
+		return c.CommitToRegistry(ctx, ref, r.tlsVerify, container.RegistryCommitOptions{})
+	}
+
+	var err error
+	for i := range r.compression {
+		comp := r.compression[i]
+		log.Info("pushing to registry", "ref", ref, "compression", comp.String())
+		err = c.CommitToRegistry(ctx, ref, r.tlsVerify, container.RegistryCommitOptions{
+			Compression:      &comp,
+			ForceCompression: i > 0,
+		})
+		if err == nil {
+			return nil
+		}
+		if !isCompressionRejected(err) {
+			return err
+		}
+		if i < len(r.compression)-1 {
+			log.Warn("registry rejected layer compression; trying next preference",
+				"ref", ref, "rejected", comp.String(), "next", r.compression[i+1].String(), "error", err)
+		}
+	}
+	return fmt.Errorf("registry rejected every configured compression: %w", err)
+}
+
+// isCompressionRejected reports whether a push failed because the registry
+// refused the manifest, which is how a registry that doesn't accept a layer
+// compression (e.g. zstd) reacts. Blob uploads are opaque bytes and succeed,
+// so the manifest PUT is the first point of refusal.
+//
+// containers/image surfaces that in three shapes:
+//
+//   - types.ManifestTypeRejectedError, when the registry answered
+//     MANIFEST_INVALID (or similar) and no other manifest type was tried;
+//   - manifest.ManifestLayerCompressionIncompatibilityError, when the only
+//     remaining manifest type can't express the compression (Docker schema2
+//     can't carry zstd);
+//   - a flattened "Uploading manifest failed, attempted the following
+//     formats" error, when copy retried other manifest types and all of them
+//     failed. That message is built with %s, which drops the typed errors
+//     above, so it has to be matched by text. copy only enters that retry
+//     loop after a manifest rejection or compression incompatibility, so the
+//     match doesn't catch unrelated failures.
+func isCompressionRejected(err error) bool {
+	var rejected types.ManifestTypeRejectedError
+	if errors.As(err, &rejected) {
+		return true
+	}
+	var incompatible manifest.ManifestLayerCompressionIncompatibilityError
+	if errors.As(err, &incompatible) {
+		return true
+	}
+	return strings.Contains(err.Error(), "Uploading manifest failed, attempted the following formats")
 }
 
 // Exists reports whether every (name, tag) pair is already present in the

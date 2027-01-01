@@ -135,6 +135,22 @@ func TestValidatePublish(t *testing.T) {
 		{"registry without url", Publish{Type: "registry"}, "requires url"},
 		{"s3 without url", Publish{Type: "s3", Bucket: "b"}, "requires url"},
 		{"s3 without bucket", Publish{Type: "s3", URL: "https://s3.example"}, "requires bucket"},
+		{"registry with compression preferences", Publish{Type: "registry", URL: "reg.io/repo", Compression: []Compression{
+			{Format: "zstd", Level: intPtr(1)}, {Format: "gzip"}}}, ""},
+		{"registry zstd max level", Publish{Type: "registry", URL: "reg.io/repo", Compression: []Compression{
+			{Format: "zstd", Level: intPtr(22)}}}, ""},
+		{"compression on a non-registry publisher", Publish{Type: "local", Compression: []Compression{
+			{Format: "zstd"}}}, "only supported by the registry publisher"},
+		{"compression without format", Publish{Type: "registry", URL: "reg.io/repo", Compression: []Compression{
+			{Level: intPtr(1)}}}, "format is required"},
+		{"unknown compression format", Publish{Type: "registry", URL: "reg.io/repo", Compression: []Compression{
+			{Format: "lz4"}}}, `format "lz4" is not supported`},
+		{"gzip level out of range", Publish{Type: "registry", URL: "reg.io/repo", Compression: []Compression{
+			{Format: "gzip", Level: intPtr(10)}}}, "gzip level 10 is out of range 1-9"},
+		{"zstd level out of range", Publish{Type: "registry", URL: "reg.io/repo", Compression: []Compression{
+			{Format: "zstd", Level: intPtr(0)}}}, "zstd level 0 is out of range 1-22"},
+		{"duplicate compression format", Publish{Type: "registry", URL: "reg.io/repo", Compression: []Compression{
+			{Format: "zstd", Level: intPtr(1)}, {Format: "zstd", Level: intPtr(3)}}}, "listed more than once"},
 	}
 
 	for _, tt := range tests {
@@ -181,6 +197,36 @@ publish:
 	}
 	if !strings.Contains(err.Error(), "requires path") {
 		t.Errorf("Expected a 'requires path' error, got %q", err.Error())
+	}
+}
+
+func intPtr(i int) *int { return &i }
+
+// TestParseAndValidate_RegistryCompression pins the YAML shape of the
+// compression preference list and its order.
+func TestParseAndValidate_RegistryCompression(t *testing.T) {
+	rendered := `
+meta:
+  name: test-image
+  tags: ["1.0"]
+layer:
+  manager:
+    name: dnf
+publish:
+  - type: registry
+    url: reg.io/repo
+    compression:
+      - format: zstd
+        level: 1
+      - format: gzip
+`
+	cfg, err := ParseAndValidate(rendered, "test.yaml")
+	if err != nil {
+		t.Fatalf("ParseAndValidate failed: %v", err)
+	}
+	got := cfg.Publish[0].Compression
+	if len(got) != 2 || got[0].String() != "zstd:1" || got[1].String() != "gzip" {
+		t.Errorf("Compression = %v, want [zstd:1 gzip]", got)
 	}
 }
 

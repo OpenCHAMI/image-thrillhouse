@@ -284,7 +284,7 @@ func newPublishers(publishes []config.Publish, arch string) ([]publisher.Publish
 			if p.TLSVerify != nil {
 				tlsVerify = *p.TLSVerify
 			}
-			publishers = append(publishers, registry.New(p.URL, tlsVerify))
+			publishers = append(publishers, registry.New(p.URL, tlsVerify, p.Compression...))
 		case "s3":
 			pub, err := newS3Publisher(p, arch, true)
 			if err != nil {

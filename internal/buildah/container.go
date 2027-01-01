@@ -21,6 +21,7 @@ import (
 	"go.podman.io/buildah"
 	"go.podman.io/buildah/define"
 	"go.podman.io/image/v5/docker"
+	"go.podman.io/image/v5/pkg/compression"
 	"go.podman.io/image/v5/types"
 	"go.podman.io/storage"
 
@@ -649,17 +650,47 @@ func (c *Container) GetIsolation() define.Isolation {
 
 // CommitToRegistry pushes straight to a remote registry, bypassing local
 // storage — cheaper in CI, where the local copy is never used again.
-func (c *Container) CommitToRegistry(ctx context.Context, ref string, tlsVerify bool) error {
+//
+// opts.Compression sets the algorithm and level for layers this push has to
+// compress (in practice, the newly built one); nil keeps the containers/image
+// default. Unless opts.ForceCompression is set, parent layers the registry
+// already holds are reused under their existing digests, so switching a child
+// to zstd never re-uploads a gzip parent.
+func (c *Container) CommitToRegistry(ctx context.Context, ref string, tlsVerify bool, opts container.RegistryCommitOptions) error {
 	imageRef, err := docker.ParseReference("//" + ref)
 	if err != nil {
 		return fmt.Errorf("parse registry ref: %w", err)
 	}
 
-	_, _, _, err = c.Builder.Commit(ctx, imageRef, buildah.CommitOptions{
+	options := buildah.CommitOptions{
 		SystemContext: newSystemContext(tlsVerify),
-	})
+	}
+	if comp := opts.Compression; comp != nil {
+		alg, err := compressionAlgorithm(comp.Format)
+		if err != nil {
+			return err
+		}
+		options.CompressionFormat = &alg
+		options.CompressionLevel = comp.Level
+		options.ForceCompressionFormat = opts.ForceCompression
+	}
+
+	_, _, _, err = c.Builder.Commit(ctx, imageRef, options)
 	if err != nil {
 		return fmt.Errorf("commit to registry: %w", err)
 	}
 	return nil
+}
+
+// compressionAlgorithm maps a config compression format to containers/image's
+// algorithm. config.Compression.Validate has already rejected anything else;
+// the error covers callers that bypass validation.
+func compressionAlgorithm(format string) (compression.Algorithm, error) {
+	switch format {
+	case config.CompressionGzip:
+		return compression.Gzip, nil
+	case config.CompressionZstd:
+		return compression.Zstd, nil
+	}
+	return compression.Algorithm{}, fmt.Errorf("unsupported compression format %q", format)
 }

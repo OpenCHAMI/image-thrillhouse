@@ -37,3 +37,18 @@ func TestBuildNamespaceOptions_OptOut(t *testing.T) {
 		}
 	}
 }
+
+func TestCompressionAlgorithm(t *testing.T) {
+	for format, want := range map[string]string{"gzip": "gzip", "zstd": "zstd"} {
+		alg, err := compressionAlgorithm(format)
+		if err != nil {
+			t.Fatalf("compressionAlgorithm(%q) error = %v", format, err)
+		}
+		if alg.Name() != want {
+			t.Errorf("compressionAlgorithm(%q) = %q, want %q", format, alg.Name(), want)
+		}
+	}
+	if _, err := compressionAlgorithm("lz4"); err == nil {
+		t.Error("compressionAlgorithm(\"lz4\") succeeded, want an error")
+	}
+}
