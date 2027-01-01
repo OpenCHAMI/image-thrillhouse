@@ -275,6 +275,7 @@ image-thrillhouse promote \
 # → /output/images/rocky-base-release-0.0.1.squashfs (single-arch)
 # → /output/images/rocky-base-release-0.0.1-x86_64.squashfs (multi-arch)
 # → /output/images/rocky-base-release-0.0.1-aarch64.squashfs (multi-arch)
+# each with its kernel and initramfs: .vmlinuz and .initramfs.img
 ```
 
 By default promote **fails if the release is already materialized** (checked via

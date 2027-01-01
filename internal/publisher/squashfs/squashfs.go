@@ -9,6 +9,7 @@ package squashfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -35,7 +36,21 @@ func New(path, arch string) *SquashfsPublisher {
 	return &SquashfsPublisher{path: path, arch: arch}
 }
 
-// Publish writes one SquashFS image to <path>/<name>-<tags[0]>.squashfs.
+// Publish writes one SquashFS image to <path>/<name>-<tags[0]>.squashfs, plus
+// the image's kernel and initramfs beside it so the output is bootable on its
+// own — the same three artifacts the S3 publisher uploads:
+//
+//	<path>/<name>-<tags[0]>.squashfs
+//	<path>/<name>-<tags[0]>.vmlinuz
+//	<path>/<name>-<tags[0]>.initramfs.img
+//
+// With an arch configured, each name has -<arch> after the tag. The kernel is
+// chosen by fsutil.FindBootFiles, the same way as for S3.
+//
+// An image with no kernel installed (empty /lib/modules) still gets its
+// squashfs, with a warning in place of the boot files. The publisher exports
+// boot artifacts already in the image; it does not create them. A kernel that
+// is present but missing its vmlinuz or initramfs is therefore an error.
 //
 // The bytes derive purely from the container mount, so one file per tag would be
 // N identical files differing only in filename. tags[0] is the identifier, same
@@ -63,14 +78,19 @@ func (s *SquashfsPublisher) Publish(ctx context.Context, c container.Container, 
 	}
 
 	primary := tags[0]
-	baseName := fmt.Sprintf("%s-%s", name, primary)
-	if s.arch != "" {
-		baseName = fmt.Sprintf("%s-%s", baseName, s.arch)
-	}
-	output := filepath.Join(s.path, fmt.Sprintf("%s.squashfs", baseName))
+	output, vmlinuz, initramfs := s.outputPaths(name, primary)
 	if len(tags) > 1 {
 		log.Info("multiple tags configured; using the first for the filename",
 			"primary", primary, "ignored_tags", tags[1:])
+	}
+
+	// Locate boot files before the slow mksquashfs so a kernel with a missing
+	// vmlinuz or initramfs fails without leaving a .squashfs behind that
+	// Exists would report as already published.
+	boot, err := fsutil.FindBootFiles(c.MountPath())
+	hasKernel := !errors.Is(err, fsutil.ErrNoKernel)
+	if hasKernel && err != nil {
+		return fmt.Errorf("find boot files: %w", err)
 	}
 
 	log.Info("creating squashfs", "squashfs", output, "source", c.MountPath())
@@ -78,8 +98,53 @@ func (s *SquashfsPublisher) Publish(ctx context.Context, c container.Container, 
 		return err
 	}
 
-	log.Info("published squashfs", "squashfs", output)
+	if !hasKernel {
+		// Not every squashfs is a bootable rootfs; a kernel-less image still
+		// publishes, it just has no boot files to accompany it.
+		log.Warn("no kernel installed in image; skipping vmlinuz and initramfs")
+		log.Info("published squashfs", "squashfs", output)
+		return nil
+	}
+
+	published := false
+	defer func() {
+		if !published {
+			removeArtifacts(log, output, vmlinuz, initramfs)
+		}
+	}()
+	if err := fsutil.CopyFile(boot.Vmlinuz, vmlinuz); err != nil {
+		return fmt.Errorf("copy vmlinuz: %w", err)
+	}
+	if err := fsutil.CopyFile(boot.Initramfs, initramfs); err != nil {
+		return fmt.Errorf("copy initramfs: %w", err)
+	}
+	published = true
+
+	log.Info("published squashfs", "squashfs", output, "vmlinuz", vmlinuz, "initramfs", initramfs,
+		"kernel_version", boot.KernelVersion)
 	return nil
+}
+
+// outputPaths returns the rootfs, kernel and initramfs paths for a tag. All
+// three carry the arch suffix, so the architectures of a multi-arch manifest
+// don't overwrite each other.
+func (s *SquashfsPublisher) outputPaths(name, tag string) (squashfs, vmlinuz, initramfs string) {
+	base := filepath.Join(s.path, fmt.Sprintf("%s-%s", name, tag))
+	if s.arch != "" {
+		base += "-" + s.arch
+	}
+	return base + ".squashfs", base + ".vmlinuz", base + ".initramfs.img"
+}
+
+// removeArtifacts removes a failed bootable publication so Exists cannot
+// mistake its rootfs for a complete artifact set on a later --skip-if-exists
+// run. It is only called after mksquashfs has successfully written a new rootfs.
+func removeArtifacts(log *slog.Logger, paths ...string) {
+	for _, path := range paths {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Warn("failed to remove incomplete squashfs artifact", "path", path, "error", err)
+		}
+	}
 }
 
 // Exists reports whether the squashfs output file for this (name, tags) pair
@@ -89,11 +154,7 @@ func (s *SquashfsPublisher) Exists(ctx context.Context, name string, tags []stri
 	if len(tags) == 0 {
 		return false, fmt.Errorf("squashfs publisher requires at least one tag")
 	}
-	baseName := fmt.Sprintf("%s-%s", name, tags[0])
-	if s.arch != "" {
-		baseName = fmt.Sprintf("%s-%s", baseName, s.arch)
-	}
-	output := filepath.Join(s.path, fmt.Sprintf("%s.squashfs", baseName))
+	output, _, _ := s.outputPaths(name, tags[0])
 	_, err := os.Stat(output)
 	if err == nil {
 		return true, nil
